@@ -1,0 +1,130 @@
+name: 2-Tier Auto-Update APK (Native Tier Only)
+
+on:
+  schedule:
+    # Daily check at 04:00 UTC — exits in ~10s with ZERO APK build unless a native binary updated
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: "Force rebuild APK even if no native-tier providers changed"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  check-native-updates:
+    runs-on: ubuntu-latest
+    outputs:
+      needs_build: ${{ steps.check.outputs.needs_build }}
+      next_version: ${{ steps.check.outputs.next_version }}
+      next_version_code: ${{ steps.check.outputs.next_version_code }}
+      summary: ${{ steps.check.outputs.summary }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check native-tier provider versions against latest release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          CURRENT_TAG=$(gh release list --limit 1 --json tagName -q '.[0].tagName' || echo "v1.0.0")
+          CURRENT_CODE=$(grep -oE 'versionCode = [0-9]+' android/app/build.gradle.kts | awk '{print $3}' || echo "1")
+          FORCE_FLAG=""
+          if [ "${{ inputs.force_build }}" = "true" ]; then
+            FORCE_FLAG="--force"
+          fi
+          node scripts/check-native-updates.mjs \
+            --baseline native-versions.json \
+            --current-tag "$CURRENT_TAG" \
+            --current-code "$CURRENT_CODE" \
+            $FORCE_FLAG
+
+  build-and-release:
+    needs: check-native-updates
+    if: needs.check-native-updates.outputs.needs_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Android NDK 27 & Gradle 8.11.1
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.1.12297006" "platforms;android-35" "build-tools;35.0.0" >/dev/null
+          curl -fsSL https://services.gradle.org/distributions/gradle-8.11.1-bin.zip -o /tmp/gradle.zip
+          unzip -q /tmp/gradle.zip -d /tmp/gradle-dist
+          echo "/tmp/gradle-dist/gradle-8.11.1/bin" >> "$GITHUB_PATH"
+
+      - name: Stage latest embedded ARM64 Paseo daemon & 6 providers
+        run: node scripts/prepare-embedded-paseo.mjs
+
+      - name: Bump version in build.gradle.kts
+        env:
+          NEXT_VER: ${{ needs.check-native-updates.outputs.next_version }}
+          NEXT_CODE: ${{ needs.check-native-updates.outputs.next_version_code }}
+        run: |
+          sed -i "s/versionCode = [0-9]\+/versionCode = ${NEXT_CODE}/" android/app/build.gradle.kts
+          sed -i "s/versionName = \"[^\"]*\"/versionName = \"${NEXT_VER}\"/" android/app/build.gradle.kts
+
+      - name: Decode persistent release keystore
+        env:
+          PASEOLLY_KEYSTORE_B64: ${{ secrets.PASEOLLY_KEYSTORE_B64 }}
+        run: |
+          echo "$PASEOLLY_KEYSTORE_B64" | base64 -d > /tmp/paseolly-release.jks
+
+      - name: Run unit tests & build signed release APK
+        working-directory: android
+        env:
+          PASEOLLY_KEYSTORE_FILE: /tmp/paseolly-release.jks
+          PASEOLLY_KEYSTORE_PASSWORD: ${{ secrets.PASEOLLY_KEYSTORE_PASSWORD }}
+          PASEOLLY_KEY_ALIAS: ${{ secrets.PASEOLLY_KEY_ALIAS }}
+          PASEOLLY_KEY_PASSWORD: ${{ secrets.PASEOLLY_KEY_PASSWORD }}
+        run: |
+          gradle testReleaseUnitTest assembleRelease --no-daemon
+
+      - name: Verify APK signature
+        env:
+          NEXT_VER: ${{ needs.check-native-updates.outputs.next_version }}
+        run: |
+          APK="android/app/build/outputs/apk/release/app-release.apk"
+          cp "$APK" "/tmp/Paseolly-v${NEXT_VER}.apk"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "/tmp/Paseolly-v${NEXT_VER}.apk"
+
+      - name: Commit updated native-versions.json and version bump
+        env:
+          NEXT_VER: ${{ needs.check-native-updates.outputs.next_version }}
+          SUMMARY: ${{ needs.check-native-updates.outputs.summary }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add native-versions.json android/app/build.gradle.kts
+          git commit -m "chore(release): v${NEXT_VER} (${SUMMARY})"
+          git tag "v${NEXT_VER}"
+          git push origin main --tags
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEXT_VER: ${{ needs.check-native-updates.outputs.next_version }}
+          SUMMARY: ${{ needs.check-native-updates.outputs.summary }}
+        run: |
+          gh release create "v${NEXT_VER}" \
+            "/tmp/Paseolly-v${NEXT_VER}.apk" \
+            "native-versions.json" \
+            --title "Paseolly v${NEXT_VER} — Auto-Updated Native Providers" \
+            --notes "Automated native-tier rebuild triggered by: **${SUMMARY}**.\n\nPure-JS providers (\`pi\`, \`gem\`, \`antigravitly\`) also updated to latest in this bundle and continue updating directly on-device via Paseolly's 2-Tier Hybrid Updater."

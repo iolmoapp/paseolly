@@ -1,0 +1,568 @@
+package com.paseolly.app.service
+
+import android.app.AlarmManager
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import androidx.core.app.NotificationCompat
+import com.paseolly.app.R
+import com.paseolly.app.config.PaseollySettings
+import com.paseolly.app.config.PaseollySettingsStore
+import com.paseolly.app.daemon.LocalDaemonState
+import com.paseolly.app.daemon.LocalDaemonStatus
+import com.paseolly.app.daemon.LocalPaseoDaemonManager
+import com.paseolly.app.ui.MainActivity
+import com.paseolly.app.updater.HybridUpdater
+import com.paseolly.app.updater.UpdateCheckResult
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+
+data class PaseollyUiState(
+    val settings: PaseollySettings = PaseollySettings(),
+    val daemonStatus: LocalDaemonStatus = LocalDaemonStatus(),
+    val batteryUnrestricted: Boolean = false,
+    val updateState: UpdateCheckResult = UpdateCheckResult(),
+)
+
+/**
+ * Persistent foreground service running the local ARM64 Paseo daemon on `127.0.0.1:6767`.
+ *
+ * Kept alive independently of any Bluetooth or peripheral state whenever the daemon is switched ON
+ * (via app UI or Android Control Center Quick Settings tile), with automatic notification recovery
+ * if dismissed and automatic restart on task swipe or device reboot.
+ */
+class PaseoDaemonService : Service() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private lateinit var store: PaseollySettingsStore
+    private lateinit var daemon: LocalPaseoDaemonManager
+    private lateinit var updater: HybridUpdater
+    private lateinit var powerManager: PowerManager
+    private lateinit var alarmManager: AlarmManager
+    private var isForegroundActive = false
+
+    private val notificationWatchdogRunnable = object : Runnable {
+        override fun run() {
+            if (!currentState().settings.daemonEnabled) return
+            if (!isPersistentNotificationShowing()) {
+                startForegroundCompat(forceNotify = true)
+            }
+            mainHandler.postDelayed(this, NOTIFICATION_WATCHDOG_MS)
+        }
+    }
+
+    private val notifDismissReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != ACTION_NOTIFICATION_DISMISSED) return
+            if (currentState().settings.daemonEnabled) {
+                startForegroundCompat(forceNotify = true)
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+        store = PaseollySettingsStore(this)
+        powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+        alarmManager = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+
+        val loaded = store.load()
+        daemon = LocalPaseoDaemonManager(this, store) { dStatus ->
+            updateState { copy(daemonStatus = dStatus) }
+            if (currentState().settings.daemonEnabled) {
+                refreshNotification()
+            }
+            PaseoDaemonTileService.requestTileUpdate(this)
+        }
+        updater = HybridUpdater(this, daemon)
+
+        updateState {
+            copy(
+                settings = loaded,
+                daemonStatus = LocalDaemonStatus(
+                    state = if (loaded.daemonEnabled) LocalDaemonState.STARTING else LocalDaemonState.STOPPED,
+                    detail = if (loaded.daemonEnabled) "Starting…" else "Stopped",
+                    hostName = loaded.hostName,
+                    password = loaded.password,
+                    relayEnabled = loaded.relayEnabled,
+                ),
+                batteryUnrestricted = queryBatteryUnrestricted(),
+                updateState = UpdateCheckResult(providers = updater.loadInstalledProviders()),
+            )
+        }
+
+        runCatching {
+            val f = IntentFilter(ACTION_NOTIFICATION_DISMISSED)
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(notifDismissReceiver, f, RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(notifDismissReceiver, f)
+            }
+        }
+
+        ensureNotificationChannel()
+        if (loaded.daemonEnabled) {
+            startForegroundCompat(forceNotify = true)
+            mainHandler.removeCallbacks(notificationWatchdogRunnable)
+            mainHandler.postDelayed(notificationWatchdogRunnable, NOTIFICATION_WATCHDOG_MS)
+            daemon.start(loaded.relayEnabled, loaded.hostName)
+        }
+        PaseoDaemonTileService.requestTileUpdate(this)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val startedAsFgs = intent?.getBooleanExtra(EXTRA_STARTED_AS_FGS, false) == true
+        when (intent?.action) {
+            ACTION_START_DAEMON -> setDaemonEnabled(true)
+            ACTION_STOP_DAEMON -> setDaemonEnabled(false)
+            ACTION_TOGGLE_DAEMON -> toggleDaemon()
+            ACTION_RESTORE_NOTIFICATION, ACTION_ENSURE_SERVICE -> {
+                if (currentState().settings.daemonEnabled) {
+                    startForegroundCompat(forceNotify = true)
+                    if (!daemon.isWantRunning()) {
+                        val s = currentState().settings
+                        daemon.start(s.relayEnabled, s.hostName)
+                    }
+                    mainHandler.removeCallbacks(notificationWatchdogRunnable)
+                    mainHandler.postDelayed(notificationWatchdogRunnable, NOTIFICATION_WATCHDOG_MS)
+                } else if (startedAsFgs) {
+                    startForegroundCompat(forceNotify = false)
+                    stopForegroundNotification()
+                }
+            }
+            else -> {
+                if (currentState().settings.daemonEnabled) {
+                    startForegroundCompat(forceNotify = false)
+                } else if (startedAsFgs) {
+                    startForegroundCompat(forceNotify = false)
+                    stopForegroundNotification()
+                }
+            }
+        }
+        refreshBatteryStatus()
+        PaseoDaemonTileService.requestTileUpdate(this)
+        return START_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        if (!currentState().settings.daemonEnabled) return
+        startForegroundCompat(forceNotify = true)
+        runCatching {
+            sendBroadcast(Intent(this, PaseoBootReceiver::class.java).setAction(ACTION_ENSURE_SERVICE))
+        }
+        scheduleServiceRecoveryAlarm(1_200L)
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        val shouldRecover = currentState().settings.daemonEnabled
+        instance = null
+        runCatching { unregisterReceiver(notifDismissReceiver) }
+        mainHandler.removeCallbacksAndMessages(null)
+        scope.cancel()
+        daemon.release()
+        PaseoDaemonTileService.requestTileUpdate(this)
+        if (shouldRecover) {
+            scheduleServiceRecoveryAlarm(1_800L)
+        }
+        super.onDestroy()
+    }
+
+    // --- Public API ---
+
+    fun setDaemonEnabled(enabled: Boolean) {
+        store.setDaemonEnabled(enabled)
+        val cur = currentState().settings.copy(daemonEnabled = enabled)
+        updateState { copy(settings = cur) }
+        if (enabled) {
+            startForegroundCompat(forceNotify = true)
+            mainHandler.removeCallbacks(notificationWatchdogRunnable)
+            mainHandler.postDelayed(notificationWatchdogRunnable, NOTIFICATION_WATCHDOG_MS)
+            daemon.start(cur.relayEnabled, cur.hostName)
+        } else {
+            mainHandler.removeCallbacks(notificationWatchdogRunnable)
+            daemon.stop()
+            stopForegroundNotification()
+        }
+        PaseoDaemonTileService.requestTileUpdate(this)
+    }
+
+    fun toggleDaemon(): Boolean {
+        val next = !currentState().settings.daemonEnabled
+        setDaemonEnabled(next)
+        return next
+    }
+
+    fun setHostName(name: String) {
+        val clean = name.trim().ifBlank { PaseollySettingsStore.DEFAULT_HOST_NAME }
+        store.setHostName(clean)
+        updateState { copy(settings = settings.copy(hostName = clean)) }
+        daemon.setHostName(clean)
+        refreshNotification()
+        PaseoDaemonTileService.requestTileUpdate(this)
+    }
+
+    fun setPassword(password: String) {
+        val clean = password.trim()
+        store.setPassword(clean)
+        updateState { copy(settings = settings.copy(password = clean)) }
+        daemon.setPassword(clean)
+    }
+
+    fun setRelayEnabled(enabled: Boolean) {
+        store.setRelayEnabled(enabled)
+        updateState { copy(settings = settings.copy(relayEnabled = enabled)) }
+        daemon.setRelayEnabled(enabled)
+    }
+
+    fun setStartOnBoot(enabled: Boolean) {
+        store.setStartOnBoot(enabled)
+        updateState { copy(settings = settings.copy(startOnBoot = enabled)) }
+    }
+
+    fun markAutostartConfigured(configured: Boolean) {
+        store.setAutostartConfigured(configured)
+        updateState { copy(settings = settings.copy(autostartConfigured = configured)) }
+    }
+
+    fun refreshBatteryStatus() {
+        updateState { copy(batteryUnrestricted = queryBatteryUnrestricted()) }
+    }
+
+    fun restartDaemon() {
+        val s = currentState().settings
+        if (!s.daemonEnabled) {
+            setDaemonEnabled(true)
+        } else {
+            daemon.restart(s.relayEnabled, s.hostName)
+        }
+    }
+
+    fun fetchPairingLink(onResult: (String, String?) -> Unit) {
+        daemon.fetchPairingLink { url, err ->
+            mainHandler.post { onResult(url, err) }
+        }
+    }
+
+    // --- 2-Tier Hybrid Updater API ---
+
+    fun checkForUpdates(onDone: (UpdateCheckResult) -> Unit = {}) {
+        updateState {
+            copy(
+                updateState = updateState.copy(
+                    checking = true,
+                    error = "",
+                    summary = "Checking GitHub Releases (native) & npm/GitHub (JS)…",
+                ),
+            )
+        }
+        scope.launch {
+            val res = runCatching { updater.checkForUpdates() }.getOrElse { err ->
+                currentState().updateState.copy(
+                    checking = false,
+                    error = err.message ?: "Update check failed",
+                    summary = "Check failed: ${err.message?.take(90) ?: "network error"}",
+                )
+            }
+            updateState { copy(updateState = res) }
+            mainHandler.post { onDone(res) }
+        }
+    }
+
+    fun runJsProvidersUpdate(onDone: (Boolean, String) -> Unit) {
+        val ids = currentState().updateState.jsOutdatedIds.ifEmpty { listOf("pi", "gem", "antigravitly") }
+        updateState {
+            copy(
+                updateState = updateState.copy(
+                    updating = true,
+                    error = "",
+                    summary = "Updating JS providers on-device…",
+                ),
+            )
+        }
+        scope.launch {
+            val res = runCatching {
+                val updated = updater.applyJsUpdates(ids) { step ->
+                    updateState { copy(updateState = updateState.copy(summary = step)) }
+                }
+                if (currentState().settings.daemonEnabled) {
+                    daemon.restart()
+                }
+                val refreshed = updater.loadInstalledProviders()
+                val msg = if (updated.isEmpty()) "No JS updates needed" else "Updated on-phone: ${updated.joinToString(", ")}"
+                updateState {
+                    copy(
+                        updateState = updateState.copy(
+                            updating = false,
+                            jsOutdatedIds = emptyList(),
+                            providers = refreshed,
+                            summary = msg,
+                            error = "",
+                        ),
+                    )
+                }
+                true to msg
+            }.getOrElse { err ->
+                val msg = err.message ?: "JS update failed"
+                updateState {
+                    copy(
+                        updateState = updateState.copy(
+                            updating = false,
+                            error = msg,
+                            summary = "Update failed: ${msg.take(100)}",
+                        ),
+                    )
+                }
+                false to msg
+            }
+            mainHandler.post { onDone(res.first, res.second) }
+        }
+    }
+
+    fun downloadAndPrepareApkInstall(onReady: (Intent?, String?) -> Unit) {
+        val url = currentState().updateState.apkDownloadUrl
+        if (url.isBlank()) {
+            onReady(null, "No APK download URL available — tap Check Updates first")
+            return
+        }
+        updateState {
+            copy(
+                updateState = updateState.copy(
+                    updating = true,
+                    progressPercent = 0,
+                    error = "",
+                    summary = "Downloading Paseolly APK update (0%)…",
+                ),
+            )
+        }
+        scope.launch {
+            val res = runCatching {
+                updater.downloadApkForInstall(url) { pct ->
+                    updateState {
+                        copy(
+                            updateState = updateState.copy(
+                                progressPercent = pct,
+                                summary = "Downloading Paseolly APK ($pct%)…",
+                            ),
+                        )
+                    }
+                }
+            }
+            res.onSuccess { intent ->
+                updateState {
+                    copy(
+                        updateState = updateState.copy(
+                            updating = false,
+                            progressPercent = 100,
+                            summary = "APK ready — confirm install in Android prompt",
+                        ),
+                    )
+                }
+                mainHandler.post { onReady(intent, null) }
+            }.onFailure { err ->
+                val msg = err.message ?: "APK download failed"
+                updateState {
+                    copy(
+                        updateState = updateState.copy(
+                            updating = false,
+                            progressPercent = -1,
+                            error = msg,
+                            summary = "Download failed: ${msg.take(90)}",
+                        ),
+                    )
+                }
+                mainHandler.post { onReady(null, msg) }
+            }
+        }
+    }
+
+    // --- Persistent Foreground Notification ---
+
+    private fun ensureNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(NotificationManager::class.java)
+            val ch = NotificationChannel(
+                CHANNEL_ID,
+                "Paseolly Daemon",
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = "Keeps the local Paseo daemon running reliably in the background"
+                setShowBadge(false)
+            }
+            nm.createNotificationChannel(ch)
+        }
+    }
+
+    private fun buildNotification(): Notification {
+        val st = currentState()
+        val d = st.daemonStatus
+        val title = when (d.state) {
+            LocalDaemonState.RUNNING -> "Paseolly · ${d.hostName} Online"
+            LocalDaemonState.EXTRACTING -> "Paseolly · Unpacking Runtime"
+            LocalDaemonState.STARTING -> "Paseolly · Starting ${d.hostName}"
+            LocalDaemonState.ERROR -> "Paseolly · Restarting Daemon"
+            LocalDaemonState.STOPPED -> "Paseolly · Stopped"
+        }
+        val content = when (d.state) {
+            LocalDaemonState.RUNNING ->
+                "${d.listenAddress} · ${if (d.password.isBlank()) "No password" else "Password protected"}${if (d.relayEnabled) " · Relay ON" else ""}"
+            else -> d.detail
+        }
+
+        val openPi = PendingIntent.getActivity(
+            this,
+            1,
+            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val stopPi = PendingIntent.getService(
+            this,
+            2,
+            Intent(this, PaseoDaemonService::class.java).setAction(ACTION_STOP_DAEMON),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val dismissPi = PendingIntent.getBroadcast(
+            this,
+            3,
+            Intent(ACTION_NOTIFICATION_DISMISSED).setPackage(packageName),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_qs_paseolly)
+            .setContentTitle(title)
+            .setContentText(content)
+            .setContentIntent(openPi)
+            .setDeleteIntent(dismissPi)
+            .setOngoing(true)
+            .setAutoCancel(false)
+            .setSilent(true)
+            .setOnlyAlertOnce(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .addAction(0, "Stop", stopPi)
+            .build()
+    }
+
+    private fun startForegroundCompat(forceNotify: Boolean = false) {
+        val notif = buildNotification()
+        if (!isForegroundActive) {
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                } else {
+                    startForeground(NOTIF_ID, notif)
+                }
+                isForegroundActive = true
+            }
+        } else if (forceNotify) {
+            runCatching {
+                val nm = getSystemService(NotificationManager::class.java)
+                nm.notify(NOTIF_ID, notif)
+            }
+        }
+    }
+
+    private fun refreshNotification() {
+        if (!currentState().settings.daemonEnabled) return
+        startForegroundCompat(forceNotify = true)
+    }
+
+    private fun stopForegroundNotification() {
+        if (isForegroundActive) {
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            isForegroundActive = false
+        }
+        runCatching {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.cancel(NOTIF_ID)
+        }
+    }
+
+    private fun isPersistentNotificationShowing(): Boolean = runCatching {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.activeNotifications.any { it.id == NOTIF_ID }
+    }.getOrDefault(false)
+
+    private fun scheduleServiceRecoveryAlarm(delayMs: Long) {
+        val pi = PendingIntent.getBroadcast(
+            this,
+            44,
+            Intent(this, PaseoBootReceiver::class.java).setAction(ACTION_ENSURE_SERVICE),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        runCatching {
+            alarmManager.setAndAllowWhileIdle(
+                AlarmManager.RTC_WAKEUP,
+                System.currentTimeMillis() + delayMs,
+                pi,
+            )
+        }
+    }
+
+    private fun queryBatteryUnrestricted(): Boolean = runCatching {
+        powerManager.isIgnoringBatteryOptimizations(packageName)
+    }.getOrDefault(false)
+
+    private fun currentState(): PaseollyUiState = _state.value
+
+    private fun updateState(transform: PaseollyUiState.() -> PaseollyUiState) {
+        _state.value = _state.value.transform()
+    }
+
+    companion object {
+        @Volatile var instance: PaseoDaemonService? = null
+        private val _state = MutableStateFlow(PaseollyUiState())
+        val state: StateFlow<PaseollyUiState> = _state
+
+        const val CHANNEL_ID = "paseolly_daemon_channel"
+        const val NOTIF_ID = 6767
+        private const val NOTIFICATION_WATCHDOG_MS = 15_000L
+
+        const val EXTRA_STARTED_AS_FGS = "started_as_fgs"
+        const val ACTION_START_DAEMON = "com.paseolly.action.START_DAEMON"
+        const val ACTION_STOP_DAEMON = "com.paseolly.action.STOP_DAEMON"
+        const val ACTION_TOGGLE_DAEMON = "com.paseolly.action.TOGGLE_DAEMON"
+        const val ACTION_ENSURE_SERVICE = "com.paseolly.action.ENSURE_SERVICE"
+        const val ACTION_RESTORE_NOTIFICATION = "com.paseolly.action.RESTORE_NOTIFICATION"
+        const val ACTION_NOTIFICATION_DISMISSED = "com.paseolly.action.NOTIFICATION_DISMISSED"
+
+        fun startServiceIntent(context: Context, action: String? = null): Intent =
+            Intent(context, PaseoDaemonService::class.java).apply {
+                if (action != null) this.action = action
+                putExtra(EXTRA_STARTED_AS_FGS, true)
+            }
+
+        fun ensureStarted(context: Context, action: String? = null) {
+            val intent = startServiceIntent(context, action)
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            }
+        }
+    }
+}

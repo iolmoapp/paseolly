@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Outer broken daemon orbit ring -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M20.3,6.8 A9.8,9.8 0 1,1 17.15,3.6"
+        android:strokeWidth="1.2"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round" />
+    <!-- Top-right active daemon node dot -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M19.0,5.0 m-1.35,0 a1.35,1.35 0 1,0 2.7,0 a1.35,1.35 0 1,0 -2.7,0" />
+    <!-- Centered Paseo-inspired continuous looping ribbon -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M14.5,15.6 C16.37,14.17 17.65,12.51 17.38,11.26 C17.13,10.22 15.88,10.15 14.77,11.36 C13.45,12.78 12.2,16.15 9.5,16.33 C7.24,16.47 6.03,14.66 6.38,12.76 C6.72,10.85 8.6,10.4 10.12,11.3 C11.37,12.03 11.65,13.66 10.37,14.28 C9.08,14.9 7.62,13.59 7.28,11.09 C6.83,7.9 8.42,6.09 10.64,6.51 C12.86,6.93 14.7,9.28 14.15,12.2 C13.87,13.66 12.94,14.98 11.72,15.81"
+        android:strokeWidth="1.75"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

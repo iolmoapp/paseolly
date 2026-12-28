@@ -1,0 +1,20 @@
+# Generated embedded native binaries & runtime archive (built reproducibly via scripts/prepare-embedded-paseo.mjs)
+android/app/src/main/jniLibs/
+android/app/src/main/assets/paseo-daemon/
+
+# Android & Gradle build outputs
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+signing.properties
+
+# OS / IDE
+.DS_Store
+.idea/
+*.iml
+node_modules/
