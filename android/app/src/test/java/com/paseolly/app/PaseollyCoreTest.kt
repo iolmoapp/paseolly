@@ -55,47 +55,62 @@ class PaseollyCoreTest {
     }
 
     @Test
-    fun hybridUpdaterDecidesCorrectTierBetweenJsOnlyAndApkRebuild() {
-        assertTrue(HybridUpdater.compareSemver("v1.0.2", "1.0.1") > 0)
-        assertEquals(0, HybridUpdater.compareSemver("v1.0.0", "1.0.0"))
+    fun hybridUpdaterDecidesCorrectTierAcrossAllFourStates() {
+        assertTrue(HybridUpdater.compareSemver("v1.1.1", "1.1.0") > 0)
+        assertEquals(0, HybridUpdater.compareSemver("v1.1.0", "1.1.0"))
         assertTrue(HybridUpdater.compareSemver("1.0.0", "1.1.0") < 0)
 
-        // When only JS providers changed (no newer APK release), use fast on-phone JS update!
+        // Missing on-phone harnesses -> install on-phone
         assertEquals(
-            UpdateActionKind.JS_ONLY_UPDATE,
+            UpdateActionKind.INSTALL_MISSING_PROVIDERS,
             HybridUpdater.decideUpdateAction(
-                installedAppVersion = "1.0.0",
-                latestReleaseTag = "v1.0.0",
-                apkDownloadUrl = "https://github.com/iolmoapp/paseolly/releases/download/v1.0.0/Paseolly-v1.0.0.apk",
-                jsOutdatedIds = listOf("pi", "gem"),
+                installedAppVersion = "1.1.0",
+                latestReleaseTag = "v1.1.0",
+                apkDownloadUrl = "https://github.com/iolmoapp/paseolly/releases/download/v1.1.0/Paseolly-v1.1.0.apk",
+                missingProviderIds = listOf("codex", "agy"),
+                onPhoneOutdatedIds = emptyList(),
             ),
         )
 
-        // When a native provider triggered a new CI APK release, require APK update!
+        // All harnesses installed, some outdated -> update directly on-phone (no APK!)
+        assertEquals(
+            UpdateActionKind.ON_PHONE_UPDATE,
+            HybridUpdater.decideUpdateAction(
+                installedAppVersion = "1.1.0",
+                latestReleaseTag = "v1.1.0",
+                apkDownloadUrl = "https://github.com/iolmoapp/paseolly/releases/download/v1.1.0/Paseolly-v1.1.0.apk",
+                missingProviderIds = emptyList(),
+                onPhoneOutdatedIds = listOf("codex", "pi", "gem"),
+            ),
+        )
+
+        // Core runtime bumped -> require lean Core APK update
         assertEquals(
             UpdateActionKind.APK_UPDATE_REQUIRED,
             HybridUpdater.decideUpdateAction(
-                installedAppVersion = "1.0.0",
-                latestReleaseTag = "v1.0.1",
-                apkDownloadUrl = "https://github.com/iolmoapp/paseolly/releases/download/v1.0.1/Paseolly-v1.0.1.apk",
-                jsOutdatedIds = listOf("pi"),
+                installedAppVersion = "1.1.0",
+                latestReleaseTag = "v1.1.1",
+                apkDownloadUrl = "https://github.com/iolmoapp/paseolly/releases/download/v1.1.1/Paseolly-v1.1.1.apk",
+                missingProviderIds = emptyList(),
+                onPhoneOutdatedIds = listOf("pi"),
             ),
         )
 
-        // Nothing outdated -> UP_TO_DATE
+        // Everything current -> UP_TO_DATE
         assertEquals(
             UpdateActionKind.UP_TO_DATE,
             HybridUpdater.decideUpdateAction(
-                installedAppVersion = "1.0.1",
-                latestReleaseTag = "v1.0.1",
-                apkDownloadUrl = "https://github.com/iolmoapp/paseolly/releases/download/v1.0.1/Paseolly-v1.0.1.apk",
-                jsOutdatedIds = emptyList(),
+                installedAppVersion = "1.1.1",
+                latestReleaseTag = "v1.1.1",
+                apkDownloadUrl = "https://github.com/iolmoapp/paseolly/releases/download/v1.1.1/Paseolly-v1.1.1.apk",
+                missingProviderIds = emptyList(),
+                onPhoneOutdatedIds = emptyList(),
             ),
         )
     }
 
     @Test
-    fun extractsBundledRuntimeWithAllSixProvidersAndPatchedHostName() {
+    fun extractsLeanCoreRuntimeWithProviderInstallerAndPatchedHostName() {
         val archive = File("src/main/assets/paseo-daemon/runtime.tgz")
         if (!archive.exists()) return
         val tmpOut = Files.createTempDirectory("paseolly-tar-test").toFile()
@@ -109,12 +124,9 @@ class PaseollyCoreTest {
             assertTrue(File(tmpOut, "node_modules/@getpaseo/server/package.json").exists())
             assertTrue(File(tmpOut, "node_modules/bcryptjs/package.json").exists())
             assertTrue(File(tmpOut, "npm/bin/npm-cli.js").exists())
-            assertTrue(File(tmpOut, "providers/claude/cli.js").exists())
-            assertTrue(File(tmpOut, "providers/pi/node_modules/@mariozechner/pi-coding-agent/dist/cli.js").exists())
-            assertTrue(File(tmpOut, "providers/gem/bin/gem.mjs").exists())
-            assertTrue(File(tmpOut, "providers/opencode/index.js").exists())
-            assertTrue(File(tmpOut, "providers/opencode/.native-links.json").exists())
+            assertTrue(File(tmpOut, "scripts/manage-providers.mjs").exists())
             assertTrue(File(tmpOut, "plugins/antigravitly/paseo-plugin.json").exists())
+            assertFalse(File(tmpOut, "providers/opencode").exists())
             assertFalse(File(tmpOut, "plugins/ringly").exists())
             assertTrue(File(tmpOut, "bundled-versions.json").exists())
             assertTrue(File(tmpOut, "cert.pem").exists())

@@ -1,16 +1,15 @@
 #!/usr/bin/env node
 /**
- * Fast (~5s) Native-Tier Version Checker for Paseolly's 2-Tier Hybrid Auto-Updater.
+ * Fast (~5s) Core-Runtime Version Checker for Paseolly's 2-Tier Hybrid Auto-Updater.
  *
- * Checks ONLY the Native APK Tier (components that cannot self-update in writable Android
- * storage under targetSdk 35 W^X):
+ * Checks ONLY the Core APK Runtime (components that must live inside the APK):
  *   - `@getpaseo/server` (npm `latest`)
- *   - Termux ARM64 `nodejs-lts`, `git`, `bun`, `codex`, `opencode`, `ripgrep`
- *   - Official Google Android ARM64 `agy` manifest
+ *   - Termux ARM64 `nodejs-lts`, `git`, `ripgrep`, `xz-utils`
  *
- * Pure-JS components (`pi`, `gem`, `antigravitly`) are intentionally EXCLUDED here so
- * GitHub Actions NEVER builds a new ~400 MB APK when only JS providers updated — those
- * update in seconds directly on-device via Paseolly's In-App JS Updater.
+ * All 6 AI provider harnesses (`claude`, `codex`, `opencode`+`bun`, `pi`, `agy`, `gem`) plus
+ * `antigravitly` install automatically on first open and update directly on-device via
+ * `scripts/manage-providers.mjs` — so GitHub Actions ONLY builds a new lean APK when the
+ * core Paseo/Node/Git runtime updates!
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -21,24 +20,16 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 
 const TERMUX_INDEX_URL = "https://packages.termux.dev/apt/termux-main/dists/stable/main/binary-aarch64/Packages";
-const AGY_MANIFEST_URL =
-  "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/android_arm64.json";
-const NATIVE_TERMUX_PKGS = ["nodejs-lts", "git", "bun", "codex", "opencode", "ripgrep"];
+const CORE_TERMUX_PKGS = ["nodejs-lts", "git", "ripgrep", "xz-utils"];
 
 function curlText(url) {
   return execFileSync("curl", ["-fsSL", url], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
 }
 
-function fetchLatestNativeVersions() {
-  // 1. Latest @getpaseo/server on npm
+function fetchLatestCoreVersions() {
   const paseoMeta = JSON.parse(curlText("https://registry.npmjs.org/@getpaseo/server/latest"));
   const paseoVersion = String(paseoMeta.version || "").trim();
 
-  // 2. Latest Google Android ARM64 agy
-  const agyManifest = JSON.parse(curlText(AGY_MANIFEST_URL));
-  const agyVersion = String(agyManifest.version || "").trim();
-
-  // 3. Termux ARM64 Packages index
   const indexText = curlText(TERMUX_INDEX_URL);
   const termux = {};
   for (const block of indexText.trim().split("\n\n")) {
@@ -48,20 +39,17 @@ function fetchLatestNativeVersions() {
       if (line.startsWith("Package: ")) pkg = line.slice(9).trim();
       else if (line.startsWith("Version: ")) ver = line.slice(9).trim();
     }
-    if (pkg && NATIVE_TERMUX_PKGS.includes(pkg)) {
+    if (pkg && CORE_TERMUX_PKGS.includes(pkg)) {
       termux[pkg] = ver;
     }
   }
 
   return {
     paseo: paseoVersion,
-    agy: agyVersion,
     "nodejs-lts": termux["nodejs-lts"] || "",
     git: termux.git || "",
-    bun: termux.bun || "",
-    codex: termux.codex || "",
-    opencode: termux.opencode || "",
     ripgrep: termux.ripgrep || "",
+    "xz-utils": termux["xz-utils"] || "",
   };
 }
 
@@ -83,8 +71,8 @@ function readBaseline(baselineArg) {
 }
 
 function bumpPatch(tag) {
-  const m = String(tag || "v1.0.0").match(/^v?(\d+)\.(\d+)\.(\d+)/);
-  if (!m) return "1.0.1";
+  const m = String(tag || "v1.1.0").match(/^v?(\d+)\.(\d+)\.(\d+)/);
+  if (!m) return "1.1.1";
   return `${m[1]}.${m[2]}.${Number(m[3]) + 1}`;
 }
 
@@ -92,18 +80,18 @@ function main() {
   const args = process.argv.slice(2);
   let baselineArg = "";
   let currentTag = "";
-  let currentCode = 1;
+  let currentCode = 2;
   let forceBuild = false;
   for (let i = 0; i < args.length; i += 1) {
     if (args[i] === "--baseline" && args[i + 1]) baselineArg = args[++i];
     else if (args[i] === "--current-tag" && args[i + 1]) currentTag = args[++i];
-    else if (args[i] === "--current-code" && args[i + 1]) currentCode = Number(args[++i]) || 1;
+    else if (args[i] === "--current-code" && args[i + 1]) currentCode = Number(args[++i]) || 2;
     else if (args[i] === "--force") forceBuild = true;
   }
 
   const baselineRaw = readBaseline(baselineArg);
   const current = baselineRaw.native || baselineRaw || {};
-  const latest = fetchLatestNativeVersions();
+  const latest = fetchLatestCoreVersions();
 
   const changed = [];
   for (const key of Object.keys(latest)) {
@@ -114,13 +102,13 @@ function main() {
   }
 
   const needsBuild = forceBuild || changed.length > 0;
-  const nextVersion = currentTag ? bumpPatch(currentTag) : "1.0.1";
+  const nextVersion = currentTag ? bumpPatch(currentTag) : "1.1.1";
   const nextCode = currentCode + 1;
   const summary = changed.length > 0
     ? changed.map((c) => `${c.name}: ${c.from} -> ${c.to}`).join(", ")
     : forceBuild
       ? "Manual forced rebuild"
-      : "No native-tier updates (JS providers update on-device)";
+      : "No core-runtime updates (all 6 AI providers update on-device)";
 
   const result = {
     needsBuild,

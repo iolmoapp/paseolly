@@ -1,20 +1,19 @@
 #!/usr/bin/env node
 /**
- * Builds the embedded Android ARM64 Paseo daemon runtime for Paseolly APK:
- *   1. Fetches latest Termux ARM64 `nodejs-lts` (Node 24 LTS), `git`, `bun`, `codex`, `opencode`, `ripgrep`,
- *      transitive shared libs, and `ca-certificates`.
- *   2. Fetches official Google Android ARM64 `agy` (Antigravity CLI) binary with SHA-512 verification.
- *   3. Performs exact same-length ELF `.dynstr` patching (`libfoo.so.X` -> `libfoo_X.so`, RUNPATH -> `$ORIGIN`,
- *      and `/data/data/com.termux/files/usr/bin/sh` -> `/system/bin/sh`) for Android `targetSdk 35` W^X compliance.
- *   4. Bundles matching `@esbuild/android-arm64` as `libesbuild.so` and compiles NDK C trampolines
- *      (`libnpm_bin.so`, `libnpx_bin.so`, `libpaseo_bin.so`, `libclaude_bin.so`, `libpi_bin.so`,
- *      `libgem_bin.so`, `libopencode_bin.so`). `libpi_bin.so` and `libgem_bin.so` check `PASEOLLY_OVERRIDES_DIR`
- *      first so on-phone JS updates take effect immediately without rebuilding the APK.
- *   5. Verifies every ELF in `jniLibs/arm64-v8a/` has a 100% closed dependency graph with zero versioned `.so.X` refs.
- *   6. Packs pruned `@getpaseo/server` (patched `host-name.js` defaulting to `Local`), `@getpaseo/cli`, `npm`,
- *      `cert.pem`, pre-installed providers (`claude`, `opencode`, `pi`, `gem`), `antigravitly` plugin, and
- *      `bundled-versions.json` into `android/app/src/main/assets/paseo-daemon/runtime.tgz`, and writes
- *      repo-root `native-versions.json` for GitHub Actions native-tier change detection.
+ * Builds the lean embedded Android ARM64 Paseo core runtime for Paseolly APK (~75-85 MB).
+ *
+ * Only the core runtime that cannot self-bootstrap is pre-installed inside the APK:
+ *   - Termux ARM64 `nodejs-lts` (Node 24 LTS), `git`, `ripgrep`, `xz-utils` (for on-phone `.deb`
+ *     extraction), transitive shared libs (`libc++`, `openssl`, `libicu`, `liblzma`, `libcurl`, etc.),
+ *     and `ca-certificates`.
+ *   - `@esbuild/android-arm64` + 16 KB-aligned NDK C trampolines (`libnpm_bin.so`, `libnpx_bin.so`,
+ *     `libpaseo_bin.so`).
+ *   - `@getpaseo/server` (patched `host-name.js` defaulting to `Local`), `@getpaseo/cli`, `npm`,
+ *     `cert.pem`, `antigravitly` plugin (2.9 MB), and `scripts/manage-providers.mjs`.
+ *
+ * All 6 AI provider harnesses (`claude`, `codex`, `opencode`+`bun`, `pi`, `agy`, `gem`) are
+ * auto-installed on first launch (and auto-updated directly on-phone via `manage-providers.mjs`)
+ * under Paseolly's `targetSdk = 28` (Termux SELinux) architecture — keeping the APK ~5x smaller!
  */
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -29,10 +28,6 @@ const ANDROID_DIR = path.join(REPO_ROOT, "android");
 const JNI_DIR = path.join(ANDROID_DIR, "app/src/main/jniLibs/arm64-v8a");
 const ASSETS_DAEMON_DIR = path.join(ANDROID_DIR, "app/src/main/assets/paseo-daemon");
 const CACHE_DIR = path.join(os.tmpdir(), "paseolly-embedded-paseo-cache");
-
-const CLAUDE_CODE_VERSION = "2.1.112"; // Last pure-Node.js cli.js release (2.1.113+ has no android-arm64 binary yet)
-const AGY_MANIFEST_URL =
-  "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/android_arm64.json";
 
 const TERMUX_BASE = "https://packages.termux.dev/apt/termux-main";
 const TERMUX_PKGS = [
@@ -52,13 +47,11 @@ const TERMUX_PKGS = [
   "libngtcp2",
   "libssh2",
   "liblzma",
+  "xz-utils",
   "zstd",
   "libexpat",
   "libiconv",
   "pcre2",
-  "bun",
-  "codex",
-  "opencode",
   "ripgrep",
 ];
 
@@ -68,6 +61,7 @@ const SONAME_MAP = {
   "libicudata.so.79": "libicudata_79.so",
   "libicui18n.so.79": "libicui18n_79.so",
   "libicuuc.so.79": "libicuuc_79.so",
+  "liblzma.so.5": "liblzma_5.so",
   "libssl.so.4": "libssl_4.so",
   "libz.so.1": "libz_1.so",
   "libzstd.so.1": "libzstd_1.so",
@@ -110,24 +104,6 @@ function fetchFile(url, dest, { force = false } = {}) {
   if (!force && fs.existsSync(dest) && fs.statSync(dest).size > 0) return;
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   run("curl", ["-fsSL", url, "-o", dest]);
-}
-
-function isElf64Aarch64(filePath) {
-  const fd = fs.openSync(filePath, "r");
-  const hdr = Buffer.alloc(20);
-  try {
-    if (fs.readSync(fd, hdr, 0, 20, 0) < 20) return false;
-  } finally {
-    fs.closeSync(fd);
-  }
-  return (
-    hdr[0] === 0x7f &&
-    hdr[1] === 0x45 &&
-    hdr[2] === 0x4c &&
-    hdr[3] === 0x46 &&
-    hdr[4] === 2 &&
-    hdr.readUInt16LE(18) === 183
-  );
 }
 
 function patchElfInPlace(filePath, { patchShell = false } = {}) {
@@ -241,20 +217,8 @@ function readElfDynamic(filePath) {
   return { needed, soname, runpath };
 }
 
-function compileNodeTrampoline(clang, outPath, scriptRelPath, { checkOverrides = false } = {}) {
+function compileNodeTrampoline(clang, outPath, scriptRelPath) {
   const srcPath = path.join(CACHE_DIR, `${path.basename(outPath)}.c`);
-  const overrideBlock = checkOverrides
-    ? `
-  const char *ovr_dir = getenv("PASEOLLY_OVERRIDES_DIR");
-  if (ovr_dir && ovr_dir[0]) {
-    char ovr_script[1024];
-    snprintf(ovr_script, sizeof(ovr_script), "%s/${scriptRelPath}", ovr_dir);
-    if (access(ovr_script, R_OK) == 0) {
-      snprintf(script_path, sizeof(script_path), "%s", ovr_script);
-    }
-  }
-`
-    : "";
   const code = `
 #include <stdio.h>
 #include <stdlib.h>
@@ -272,7 +236,6 @@ int main(int argc, char **argv) {
   char script_path[1024];
   snprintf(node_bin, sizeof(node_bin), "%s/libnode_bin.so", lib_dir);
   snprintf(script_path, sizeof(script_path), "%s/${scriptRelPath}", daemon_dir);
-${overrideBlock}
   char **new_argv = (char **)calloc((size_t)argc + 3, sizeof(char *));
   if (!new_argv) return 126;
   new_argv[0] = node_bin;
@@ -287,58 +250,8 @@ ${overrideBlock}
 }
 `;
   fs.writeFileSync(srcPath, code, "utf8");
-  run(clang, ["-O2", "-fPIE", "-pie", "-s", srcPath, "-o", outPath]);
-}
-
-function compileOpenCodeTrampoline(clang, outPath, opencodeVersion) {
-  const srcPath = path.join(CACHE_DIR, `${path.basename(outPath)}.c`);
-  const code = `
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
-
-int main(int argc, char **argv) {
-  const char *lib_dir = getenv("PASEOLLY_LIB_DIR");
-  const char *daemon_dir = getenv("PASEOLLY_DAEMON_DIR");
-  if (!lib_dir || !daemon_dir) {
-    fprintf(stderr, "Paseolly opencode error: PASEOLLY_LIB_DIR or PASEOLLY_DAEMON_DIR unset\\n");
-    return 127;
-  }
-  setenv("OPENCODE_DISABLE_AUTOUPDATE", "1", 0);
-  if (!getenv("OPENCODE_PTY_SOCKET_DIR")) {
-    const char *tmp = getenv("TMPDIR");
-    if (tmp && tmp[0]) setenv("OPENCODE_PTY_SOCKET_DIR", tmp, 1);
-  }
-  char bun_bin[1024];
-  char config_arg[1024];
-  char entry_path[1024];
-  snprintf(bun_bin, sizeof(bun_bin), "%s/libbun_bin.so", lib_dir);
-  snprintf(config_arg, sizeof(config_arg), "--config=%s/providers/opencode/bunfig.toml", daemon_dir);
-  snprintf(entry_path, sizeof(entry_path), "%s/providers/opencode/index.js", daemon_dir);
-
-  const int fixed = 8;
-  char **new_argv = (char **)calloc((size_t)argc + fixed + 1, sizeof(char *));
-  if (!new_argv) return 126;
-  new_argv[0] = bun_bin;
-  new_argv[1] = "--smol";
-  new_argv[2] = "--no-install";
-  new_argv[3] = "--no-env-file";
-  new_argv[4] = "--no-warnings";
-  new_argv[5] = config_arg;
-  new_argv[6] = "--user-agent=opencode/latest/${opencodeVersion}/cli";
-  new_argv[7] = entry_path;
-  for (int i = 1; i < argc; i++) {
-    new_argv[i + fixed - 1] = argv[i];
-  }
-  new_argv[argc + fixed - 1] = NULL;
-  execv(bun_bin, new_argv);
-  perror("execv libbun_bin.so failed");
-  return 127;
-}
-`;
-  fs.writeFileSync(srcPath, code, "utf8");
-  run(clang, ["-O2", "-fPIE", "-pie", "-s", srcPath, "-o", outPath]);
+  // 16 KB page-size alignment for full Android 15+ compatibility.
+  run(clang, ["-O2", "-fPIE", "-pie", "-Wl,-z,max-page-size=16384", "-s", srcPath, "-o", outPath]);
 }
 
 function patchPaseoHostNameJs(stageDir) {
@@ -372,183 +285,6 @@ export function getHostName() {
 }
 `;
   fs.writeFileSync(hostNamePath, patched, "utf8");
-}
-
-function fetchAgyAndroidArm64(outSoPath) {
-  const agyCache = path.join(CACHE_DIR, "agy-android-arm64");
-  fs.mkdirSync(agyCache, { recursive: true });
-  const manifestPath = path.join(agyCache, "manifest.json");
-  fetchFile(AGY_MANIFEST_URL, manifestPath, { force: true });
-  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-  const version = manifest.version || "latest";
-  const tgzUrl = manifest.url;
-  const expectedSha512 = manifest.sha512;
-  if (!tgzUrl) throw new Error("Antigravity android_arm64 manifest missing url");
-
-  const tgzPath = path.join(agyCache, `agy-${version}.tar.gz`);
-  fetchFile(tgzUrl, tgzPath);
-
-  if (expectedSha512) {
-    const actualSha512 = crypto.createHash("sha512").update(fs.readFileSync(tgzPath)).digest("hex");
-    if (actualSha512 !== expectedSha512) {
-      fs.rmSync(tgzPath, { force: true });
-      throw new Error(`Antigravity SHA-512 mismatch: expected ${expectedSha512}, got ${actualSha512}`);
-    }
-  }
-
-  const extractDir = path.join(agyCache, `extract-${version}`);
-  const findAgyBin = () =>
-    ["antigravity", "bin/agy", "agy"].map((rel) => path.join(extractDir, rel)).find((p) => fs.existsSync(p));
-  if (!findAgyBin()) {
-    fs.rmSync(extractDir, { recursive: true, force: true });
-    fs.mkdirSync(extractDir, { recursive: true });
-    run("tar", ["-xzf", tgzPath, "-C", extractDir]);
-  }
-  const agyBin = findAgyBin();
-  if (!agyBin) throw new Error(`antigravity/agy binary missing inside ${tgzPath}`);
-  fs.copyFileSync(agyBin, outSoPath);
-  fs.chmodSync(outSoPath, 0o755);
-  console.log(`Bundled Google Antigravity CLI (agy ${version}) -> libagy_bin.so`);
-  return version;
-}
-
-function stageOpenCode(usrDir, stageDir) {
-  const srcDir = path.join(usrDir, "lib/opencode");
-  const dstDir = path.join(stageDir, "providers/opencode");
-  fs.mkdirSync(dstDir, { recursive: true });
-
-  const nativeLinks = {};
-  for (const name of fs.readdirSync(srcDir)) {
-    const srcPath = path.join(srcDir, name);
-    if (!fs.lstatSync(srcPath).isFile()) continue;
-
-    if (name.endsWith(".dll") || name.endsWith(".dylib") || name.startsWith("bun-app-archive-")) continue;
-
-    if (name.endsWith(".so") || name.endsWith(".node") || name.startsWith("opencode-pty-")) {
-      if (!isElf64Aarch64(srcPath)) continue;
-      const { needed } = readElfDynamic(srcPath);
-      if (needed.some((d) => d.includes(".so.6") || d.includes("libpthread"))) continue;
-
-      let libName;
-      let patchShell = false;
-      if (name.startsWith("libopentui-")) libName = "libopencode_opentui.so";
-      else if (name === "watcher.node") libName = "libopencode_watcher.so";
-      else if (name.startsWith("opencode-pty-")) {
-        libName = "libopencode_pty.so";
-        patchShell = true;
-      } else continue;
-
-      const jniOut = path.join(JNI_DIR, libName);
-      fs.copyFileSync(srcPath, jniOut);
-      patchElfInPlace(jniOut, { patchShell });
-      fs.chmodSync(jniOut, 0o755);
-      nativeLinks[name] = libName;
-      continue;
-    }
-
-    const dstPath = path.join(dstDir, name);
-    if (name.endsWith(".js")) {
-      let text = fs.readFileSync(srcPath, "utf8");
-      text = text.replaceAll('"/data/data/com.termux/files/usr/lib/opencode/chunk-', '"./chunk-');
-      text = text.replace(
-        /"\/data\/data\/com\.termux\/files\/usr\/lib\/opencode\/([^"]+)"/g,
-        '(new URL("./$1",import.meta.url).pathname)',
-      );
-      text = text.replace("#!/data/data/com.termux/files/usr/bin/env bun", "#!/usr/bin/env bun");
-      fs.writeFileSync(dstPath, text, "utf8");
-    } else {
-      fs.copyFileSync(srcPath, dstPath);
-    }
-  }
-
-  fs.writeFileSync(path.join(dstDir, ".native-links.json"), JSON.stringify(nativeLinks, null, 2) + "\n", "utf8");
-  console.log("Staged OpenCode provider with native links:", nativeLinks);
-  return Object.values(nativeLinks).map((l) => path.join(JNI_DIR, l));
-}
-
-function stageClaudeCode(stageDir) {
-  const claudeCache = path.join(CACHE_DIR, `claude-${CLAUDE_CODE_VERSION}`);
-  const pkgDir = path.join(claudeCache, "package");
-  if (!fs.existsSync(path.join(pkgDir, "cli.js"))) {
-    fs.rmSync(claudeCache, { recursive: true, force: true });
-    fs.mkdirSync(claudeCache, { recursive: true });
-    run("npm", ["pack", `@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}`, "--silent"], { cwd: claudeCache });
-    const tgz = fs.readdirSync(claudeCache).find((f) => f.endsWith(".tgz"));
-    run("tar", ["-xzf", tgz], { cwd: claudeCache });
-  }
-  const dstDir = path.join(stageDir, "providers/claude");
-  fs.mkdirSync(dstDir, { recursive: true });
-  for (const entry of fs.readdirSync(pkgDir)) {
-    if (entry === "vendor") continue;
-    run("cp", ["-a", path.join(pkgDir, entry), path.join(dstDir, entry)]);
-  }
-  console.log(`Staged Claude Code CLI (${CLAUDE_CODE_VERSION})`);
-  return CLAUDE_CODE_VERSION;
-}
-
-function stagePiAgent(stageDir, piVersion) {
-  const piCache = path.join(CACHE_DIR, `pi-${piVersion}`);
-  const piCli = path.join(piCache, "node_modules/@mariozechner/pi-coding-agent/dist/cli.js");
-  if (!fs.existsSync(piCli)) {
-    fs.rmSync(piCache, { recursive: true, force: true });
-    fs.mkdirSync(piCache, { recursive: true });
-    fs.writeFileSync(
-      path.join(piCache, "package.json"),
-      JSON.stringify(
-        { name: "paseolly-embedded-pi", private: true, dependencies: { "@mariozechner/pi-coding-agent": piVersion } },
-        null,
-        2,
-      ),
-    );
-    run(
-      "npm",
-      ["install", "--omit=dev", "--omit=optional", "--ignore-scripts", "--no-audit", "--no-fund"],
-      { cwd: piCache },
-    );
-  }
-  const dstDir = path.join(stageDir, "providers/pi");
-  fs.mkdirSync(dstDir, { recursive: true });
-  run("cp", ["-a", path.join(piCache, "node_modules"), path.join(dstDir, "node_modules")]);
-  run("python3", [
-    "-c",
-    `
-import os, shutil, sys
-root = sys.argv[1]
-for dirpath, dirnames, filenames in os.walk(root):
-    for d in list(dirnames):
-        if d in ("examples", "docs", "test", "tests", "__tests__"):
-            shutil.rmtree(os.path.join(dirpath, d), ignore_errors=True)
-            dirnames.remove(d)
-    for fn in filenames:
-        p = os.path.join(dirpath, fn)
-        if fn.endswith((".d.ts", ".d.cts", ".d.mts", ".map", ".md", ".ts", ".tsx")) and not fn.endswith(".d.js"):
-            if os.path.basename(dirpath) != "themes":
-                try: os.remove(p)
-                except OSError: pass
-`,
-    path.join(dstDir, "node_modules"),
-  ]);
-  console.log(`Staged Pi Coding Agent (${piVersion})`);
-  return piVersion;
-}
-
-function stageGemCli(stageDir) {
-  const localGemDir = path.join(os.homedir(), ".local/share/gem");
-  let gemSrc = localGemDir;
-  if (!fs.existsSync(path.join(gemSrc, "bin/gem.mjs"))) {
-    gemSrc = path.join(CACHE_DIR, "gem-repo");
-    fs.rmSync(gemSrc, { recursive: true, force: true });
-    run("git", ["clone", "--depth", "1", "https://github.com/iolmoapp/gem.git", gemSrc]);
-  }
-  const dstDir = path.join(stageDir, "providers/gem");
-  fs.mkdirSync(dstDir, { recursive: true });
-  for (const item of ["package.json", "LICENSE", "bin", "src"]) {
-    const s = path.join(gemSrc, item);
-    if (fs.existsSync(s)) run("cp", ["-a", s, path.join(dstDir, item)]);
-  }
-  const pkg = JSON.parse(fs.readFileSync(path.join(dstDir, "package.json"), "utf8"));
-  console.log(`Staged Gem CLI (${pkg.version}) from ${gemSrc}`);
-  return String(pkg.version || "1.0.0");
 }
 
 function stageAntigravitlyPlugin(stageDir) {
@@ -587,14 +323,11 @@ function main() {
   const clang = findNdkBin("aarch64-linux-android26-clang");
   console.log("Using NDK clang:", clang);
 
-  // Resolve latest Paseo + Pi versions dynamically from npm
   const paseoMeta = curlJson("https://registry.npmjs.org/@getpaseo/server/latest");
-  const PASEO_VERSION = String(paseoMeta.version || "0.22.4").trim();
-  const piMeta = curlJson("https://registry.npmjs.org/@mariozechner/pi-coding-agent/latest");
-  const PI_AGENT_VERSION = String(piMeta.version || "0.73.1").trim();
-  console.log(`Resolved Paseo=${PASEO_VERSION}, Pi=${PI_AGENT_VERSION}`);
+  const PASEO_VERSION = String(paseoMeta.version || "0.23.0").trim();
+  console.log(`Resolved Paseo=${PASEO_VERSION}`);
 
-  // 1. Download Termux Packages index + required ARM64 .deb files
+  // 1. Download Termux Packages index + lean core ARM64 .deb files (NO 300 MB harnesses!)
   const indexFile = path.join(CACHE_DIR, "Packages");
   fetchFile(`${TERMUX_BASE}/dists/stable/main/binary-aarch64/Packages`, indexFile, { force: true });
   const indexText = fs.readFileSync(indexFile, "utf8");
@@ -613,8 +346,6 @@ function main() {
   fs.mkdirSync(debDir, { recursive: true });
   fs.rmSync(rootfsDir, { recursive: true, force: true });
   fs.mkdirSync(rootfsDir, { recursive: true });
-
-  const opencodeVersion = (pkgIndex.get("opencode")?.Version || "2.6.7").split("-")[0];
 
   const downloadedDebs = [];
   for (const pkg of TERMUX_PKGS) {
@@ -650,7 +381,7 @@ for deb in sys.argv[2:]:
     ...downloadedDebs,
   ]);
 
-  // 2. Populate jniLibs/arm64-v8a/
+  // 2. Populate jniLibs/arm64-v8a/ with CORE runtime binaries only (~42 MB compressed!)
   const usr = path.join(rootfsDir, "data/data/com.termux/files/usr");
   const libDir = path.join(usr, "lib");
 
@@ -665,9 +396,8 @@ for deb in sys.argv[2:]:
     { src: path.join(usr, "bin/node"), dst: "libnode_bin.so", patchShell: true },
     { src: path.join(usr, "bin/git"), dst: "libgit_bin.so", patchShell: true },
     { src: path.join(usr, "libexec/git-core/git-remote-https"), dst: "libgit_remote_https.so", patchShell: false },
-    { src: path.join(usr, "bin/bun"), dst: "libbun_bin.so", patchShell: true },
-    { src: path.join(usr, "bin/codex"), dst: "libcodex_bin.so", patchShell: true },
     { src: path.join(usr, "bin/rg"), dst: "librg_bin.so", patchShell: false },
+    { src: path.join(usr, "bin/xz"), dst: "libxz_bin.so", patchShell: false },
   ];
   for (const item of binsToInstall) {
     const outPath = path.join(JNI_DIR, item.dst);
@@ -676,16 +406,8 @@ for deb in sys.argv[2:]:
     fs.chmodSync(outPath, 0o755);
   }
 
-  const opencodeJniLibs = stageOpenCode(usr, stageDir);
-  const agyOut = path.join(JNI_DIR, "libagy_bin.so");
-  const agyVersion = fetchAgyAndroidArm64(agyOut);
-
-  // BFS transitive shared libs across all native binaries
-  const queue = [
-    ...binsToInstall.map((b) => path.join(JNI_DIR, b.dst)),
-    ...opencodeJniLibs,
-    agyOut,
-  ];
+  // BFS transitive shared libs across core binaries
+  const queue = binsToInstall.map((b) => path.join(JNI_DIR, b.dst));
   const copiedLibs = new Set();
   const reverseSoname = Object.fromEntries(Object.entries(SONAME_MAP).map(([orig, mapped]) => [mapped, orig]));
 
@@ -708,7 +430,7 @@ for deb in sys.argv[2:]:
     }
   }
 
-  // Stage @getpaseo/server + @getpaseo/cli first so we read the EXACT installed esbuild version!
+  // Stage @getpaseo/server + @getpaseo/cli
   const nmCache = path.join(CACHE_DIR, `paseo-nm-${PASEO_VERSION}`);
   if (!fs.existsSync(path.join(nmCache, "node_modules/@getpaseo/server/package.json"))) {
     fs.mkdirSync(nmCache, { recursive: true });
@@ -746,23 +468,12 @@ for deb in sys.argv[2:]:
   fs.copyFileSync(esbuildBin, path.join(JNI_DIR, "libesbuild.so"));
   fs.chmodSync(path.join(JNI_DIR, "libesbuild.so"), 0o755);
 
-  // Compile NDK C trampolines (pi & gem check PASEOLLY_OVERRIDES_DIR first for instant on-phone JS updates!)
+  // Compile 16 KB-aligned core NDK C trampolines
   compileNodeTrampoline(clang, path.join(JNI_DIR, "libnpm_bin.so"), "npm/bin/npm-cli.js");
   compileNodeTrampoline(clang, path.join(JNI_DIR, "libnpx_bin.so"), "npm/bin/npx-cli.js");
   compileNodeTrampoline(clang, path.join(JNI_DIR, "libpaseo_bin.so"), "node_modules/@getpaseo/cli/bin/paseo");
-  compileNodeTrampoline(clang, path.join(JNI_DIR, "libclaude_bin.so"), "providers/claude/cli.js");
-  compileNodeTrampoline(
-    clang,
-    path.join(JNI_DIR, "libpi_bin.so"),
-    "providers/pi/node_modules/@mariozechner/pi-coding-agent/dist/cli.js",
-    { checkOverrides: true },
-  );
-  compileNodeTrampoline(clang, path.join(JNI_DIR, "libgem_bin.so"), "providers/gem/bin/gem.mjs", {
-    checkOverrides: true,
-  });
-  compileOpenCodeTrampoline(clang, path.join(JNI_DIR, "libopencode_bin.so"), opencodeVersion);
 
-  // 3. Strictly audit EVERY ELF in jniLibs/arm64-v8a/
+  // 3. Audit EVERY ELF in jniLibs/arm64-v8a/ (closed deps + 16 KB PT_LOAD alignment!)
   const jniFiles = new Set(fs.readdirSync(JNI_DIR));
   for (const file of Array.from(jniFiles).sort()) {
     if (!file.startsWith("lib") || !file.endsWith(".so")) {
@@ -781,7 +492,7 @@ for deb in sys.argv[2:]:
       }
     }
   }
-  console.log(`ELF audit PASSED for all ${jniFiles.size} arm64-v8a libraries!`);
+  console.log(`ELF audit PASSED for all ${jniFiles.size} core arm64-v8a libraries!`);
 
   // 4. Copy & prune Paseo runtime
   const dstNm = path.join(stageDir, "node_modules");
@@ -818,11 +529,14 @@ for dirpath, dirnames, filenames in os.walk(root):
 
   patchPaseoHostNameJs(stageDir);
 
-  // Stage pure-JS providers + Antigravitly plugin (NO ringly plugin in standalone Paseolly!)
-  const claudeVer = stageClaudeCode(stageDir);
-  const piVer = stagePiAgent(stageDir, PI_AGENT_VERSION);
-  const gemVer = stageGemCli(stageDir);
+  // Bundle tiny Antigravitly plugin (2.9 MB) + on-phone provider auto-installer script
   const antigravitlyVer = stageAntigravitlyPlugin(stageDir);
+  fs.mkdirSync(path.join(stageDir, "scripts"), { recursive: true });
+  fs.copyFileSync(
+    path.join(REPO_ROOT, "scripts/manage-providers.mjs"),
+    path.join(stageDir, "scripts/manage-providers.mjs"),
+  );
+  fs.chmodSync(path.join(stageDir, "scripts/manage-providers.mjs"), 0o755);
 
   // Bundle pure-JS npm CLI
   const npmCache = path.join(CACHE_DIR, "npm-cli");
@@ -840,24 +554,18 @@ for dirpath, dirnames, filenames in os.walk(root):
   fs.copyFileSync(path.join(usr, "etc/tls/cert.pem"), path.join(stageDir, "cert.pem"));
   fs.mkdirSync(path.join(stageDir, "git-templates"), { recursive: true });
 
-  // Write bundled-versions.json (both Native + JS tiers for in-app HybridUpdater)
+  // Core runtime versions tracked for CI APK rebuilds (all 6 AI harnesses install & update on-phone!)
   const nativeVersions = {
     paseo: PASEO_VERSION,
-    agy: agyVersion,
     "nodejs-lts": pkgIndex.get("nodejs-lts")?.Version || "",
     git: pkgIndex.get("git")?.Version || "",
-    bun: pkgIndex.get("bun")?.Version || "",
-    codex: pkgIndex.get("codex")?.Version || "",
-    opencode: pkgIndex.get("opencode")?.Version || "",
     ripgrep: pkgIndex.get("ripgrep")?.Version || "",
+    "xz-utils": pkgIndex.get("xz-utils")?.Version || "",
   };
   const bundledVersions = {
     generatedAt: new Date().toISOString(),
     native: nativeVersions,
     js: {
-      claude: claudeVer,
-      pi: piVer,
-      gem: gemVer,
       antigravitly: antigravitlyVer,
     },
   };
@@ -868,7 +576,7 @@ for dirpath, dirnames, filenames in os.walk(root):
     "utf8",
   );
 
-  // Pack compressed runtime archive into Android assets (.tgz so AAPT2 never strips .gz!)
+  // Pack compressed core runtime archive into Android assets
   fs.rmSync(ASSETS_DAEMON_DIR, { recursive: true, force: true });
   fs.mkdirSync(ASSETS_DAEMON_DIR, { recursive: true });
   const archivePath = path.join(ASSETS_DAEMON_DIR, "runtime.tgz");
@@ -881,7 +589,7 @@ for dirpath, dirnames, filenames in os.walk(root):
   fs.writeFileSync(path.join(ASSETS_DAEMON_DIR, "bundled-versions.json"), JSON.stringify(bundledVersions, null, 2) + "\n", "utf8");
 
   const szMb = (fs.statSync(archivePath).size / 1e6).toFixed(1);
-  console.log(`Built ${archivePath} (${szMb} MB), version=${PASEO_VERSION}-${hash}`);
+  console.log(`Built lean core ${archivePath} (${szMb} MB), version=${PASEO_VERSION}-${hash}`);
 }
 
 main();

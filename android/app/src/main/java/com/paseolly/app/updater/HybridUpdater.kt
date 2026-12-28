@@ -6,21 +6,22 @@ import androidx.core.content.FileProvider
 import com.paseolly.app.BuildConfig
 import com.paseolly.app.daemon.LocalPaseoDaemonManager
 import org.json.JSONObject
-import java.io.BufferedInputStream
+import java.io.BufferedReader
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
-import java.util.zip.GZIPInputStream
 
 enum class UpdateTier {
-    JS_IN_APP,
-    NATIVE_APK,
+    ON_PHONE,
+    CORE_APK,
 }
 
 enum class UpdateActionKind {
     UP_TO_DATE,
-    JS_ONLY_UPDATE,
+    INSTALL_MISSING_PROVIDERS,
+    ON_PHONE_UPDATE,
     APK_UPDATE_REQUIRED,
 }
 
@@ -30,72 +31,135 @@ data class ProviderVersionInfo(
     val installedVersion: String,
     val latestVersion: String? = null,
     val tier: UpdateTier,
-    val overriddenOnDevice: Boolean = false,
+    val installed: Boolean = true,
+    val installing: Boolean = false,
+    val detail: String = "",
 ) {
     val hasUpdate: Boolean
-        get() = !latestVersion.isNullOrBlank() && latestVersion != installedVersion
+        get() = installed && !latestVersion.isNullOrBlank() && latestVersion != installedVersion
 }
 
 data class UpdateCheckResult(
     val actionKind: UpdateActionKind = UpdateActionKind.UP_TO_DATE,
-    val summary: String = "Tap Check Updates to inspect all 6 providers",
+    val summary: String = "Core runtime pre-installed; 6 AI providers auto-install & update on-phone",
     val providers: List<ProviderVersionInfo> = emptyList(),
     val installedAppVersion: String = BuildConfig.VERSION_NAME,
     val latestReleaseTag: String = "",
     val latestReleaseNotes: String = "",
     val apkDownloadUrl: String = "",
-    val jsOutdatedIds: List<String> = emptyList(),
+    val onPhoneOutdatedIds: List<String> = emptyList(),
+    val missingProviderIds: List<String> = emptyList(),
     val checking: Boolean = false,
     val updating: Boolean = false,
     val progressPercent: Int = -1,
     val error: String = "",
 )
 
+data class ProviderInstallOutcome(
+    val installedCount: Int,
+    val installedSummary: List<String>,
+    val failedSummary: List<String>,
+)
+
 /**
- * 2-Tier Hybrid Auto-Updater for Paseolly:
- *  - Tier 1 (In-App JS): checks npm & GitHub for `pi`, `gem`, and `antigravitly`, installing
- *    them directly into writable `filesDir/paseo-daemon-overrides/` without rebuilding/downloading an APK.
- *  - Tier 2 (Native APK): checks GitHub Releases (`iolmoapp/paseolly`) which GitHub Actions ONLY
- *    builds when a native ARM64 binary (`agy`, `codex`, `opencode`, `bun`, `node`, `paseo`) updates,
- *    downloading and triggering Android's in-place package installer.
+ * 2-Tier Hybrid Installer & Auto-Updater for Paseolly:
+ *  - Tier 1 (On-Phone): All 6 AI providers (`gem`, `claude`, `pi`, `opencode`+`bun`, `codex`, `agy`)
+ *    plus `antigravitly` auto-install on first open and auto-update directly inside `filesDir` via
+ *    `scripts/manage-providers.mjs` (zero 400 MB APK!).
+ *  - Tier 2 (Core APK): GitHub Actions builds a lean (~80 MB) signed APK ONLY when core runtime
+ *    binaries (`paseo`, `nodejs-lts`, `git`, `ripgrep`, `xz-utils`) update.
  */
 class HybridUpdater(
     private val context: Context,
     private val daemon: LocalPaseoDaemonManager,
 ) {
-    fun loadInstalledProviders(): List<ProviderVersionInfo> {
+    fun loadInstalledProviders(
+        activeId: String? = null,
+        activeStep: String = "",
+        latestMap: Map<String, String> = emptyMap(),
+    ): List<ProviderVersionInfo> {
         val bundled = readBundledVersionsJson()
         val overrides = readOverridesVersionsJson()
         val nativeObj = bundled.optJSONObject("native") ?: JSONObject()
         val jsObj = bundled.optJSONObject("js") ?: JSONObject()
 
-        fun jsVer(key: String): Pair<String, Boolean> {
-            val ovr = overrides.optString(key, "").trim()
-            if (ovr.isNotEmpty()) return ovr to true
-            return jsObj.optString(key, "bundled").trim().ifBlank { "bundled" } to false
+        fun providerRow(id: String, label: String): ProviderVersionInfo {
+            val ok = isProviderInstalledOnDisk(id)
+            val ver = if (ok) overrides.optString(id, "installed").trim().ifBlank { "installed" } else "Not installed"
+            val isAct = activeId == id
+            return ProviderVersionInfo(
+                id = id,
+                label = label,
+                installedVersion = ver,
+                latestVersion = latestMap[id]?.ifBlank { null },
+                tier = UpdateTier.ON_PHONE,
+                installed = ok,
+                installing = isAct,
+                detail = if (isAct) activeStep else "",
+            )
         }
 
-        val (piVer, piOvr) = jsVer("pi")
-        val (gemVer, gemOvr) = jsVer("gem")
-        val (agyPluginVer, agyPluginOvr) = jsVer("antigravitly")
-        val claudeVer = jsObj.optString("claude", "2.1.112")
+        val antigravitlyOverride = File(daemon.overridesDir, "plugins/antigravitly/paseo-plugin.json").exists()
+        val antigravitlyVer = if (antigravitlyOverride) {
+            overrides.optString("antigravitly", "updated").trim().ifBlank { "updated" }
+        } else {
+            jsObj.optString("antigravitly", "bundled").trim().ifBlank { "bundled" }
+        }
 
         return listOf(
-            ProviderVersionInfo("paseo", "Paseo Server", nativeObj.optString("paseo", "bundled"), tier = UpdateTier.NATIVE_APK),
-            ProviderVersionInfo("claude", "Claude Code", claudeVer, tier = UpdateTier.NATIVE_APK),
-            ProviderVersionInfo("codex", "Codex CLI", nativeObj.optString("codex", "bundled"), tier = UpdateTier.NATIVE_APK),
-            ProviderVersionInfo("opencode", "OpenCode", nativeObj.optString("opencode", "bundled"), tier = UpdateTier.NATIVE_APK),
-            ProviderVersionInfo("agy", "Antigravity (agy)", nativeObj.optString("agy", "bundled"), tier = UpdateTier.NATIVE_APK),
-            ProviderVersionInfo("pi", "Pi Agent", piVer, tier = UpdateTier.JS_IN_APP, overriddenOnDevice = piOvr),
-            ProviderVersionInfo("gem", "Gem CLI", gemVer, tier = UpdateTier.JS_IN_APP, overriddenOnDevice = gemOvr),
-            ProviderVersionInfo("antigravitly", "Antigravitly Plugin", agyPluginVer, tier = UpdateTier.JS_IN_APP, overriddenOnDevice = agyPluginOvr),
+            ProviderVersionInfo(
+                id = "paseo",
+                label = "Paseo Core",
+                installedVersion = nativeObj.optString("paseo", "bundled"),
+                tier = UpdateTier.CORE_APK,
+                installed = true,
+            ),
+            providerRow("claude", "Claude Code"),
+            providerRow("codex", "Codex CLI"),
+            providerRow("opencode", "OpenCode"),
+            providerRow("agy", "Antigravity (agy)"),
+            providerRow("pi", "Pi Agent"),
+            providerRow("gem", "Gem CLI"),
+            ProviderVersionInfo(
+                id = "antigravitly",
+                label = "Antigravitly Plugin",
+                installedVersion = antigravitlyVer,
+                latestVersion = latestMap["antigravitly"]?.ifBlank { null },
+                tier = UpdateTier.ON_PHONE,
+                installed = true,
+                installing = activeId == "antigravitly",
+                detail = if (activeId == "antigravitly") activeStep else "",
+            ),
         )
     }
 
-    fun checkForUpdates(): UpdateCheckResult {
-        val installed = loadInstalledProviders()
+    fun missingProviderIds(): List<String> =
+        ON_PHONE_PROVIDER_IDS.filter { !isProviderInstalledOnDisk(it) }
 
-        // 1. Check latest GitHub Release (Native APK Tier)
+    fun isProviderInstalledOnDisk(id: String): Boolean {
+        val bin = File(daemon.overridesBinDir, id)
+        return when (id) {
+            "gem" -> bin.exists() && File(daemon.overridesDir, "providers/gem/bin/gem.mjs").exists()
+            "claude" -> bin.exists() && File(daemon.overridesDir, "providers/claude/cli.js").exists()
+            "pi" -> bin.exists() && File(
+                daemon.overridesDir,
+                "providers/pi/node_modules/@mariozechner/pi-coding-agent/dist/cli.js",
+            ).exists()
+            "opencode" -> bin.exists() &&
+                File(daemon.overridesBinDir, "bun").exists() &&
+                File(daemon.overridesDir, "providers/opencode/index.js").exists()
+            "codex" -> bin.exists()
+            "agy" -> bin.exists()
+            "antigravitly" -> File(daemon.overridesDir, "plugins/antigravitly/paseo-plugin.json").exists() ||
+                File(daemon.daemonDir, "plugins/antigravitly/paseo-plugin.json").exists()
+            else -> false
+        }
+    }
+
+    fun checkForUpdates(): UpdateCheckResult {
+        daemon.ensureRuntimeReadySync()
+
+        // 1. Check GitHub Release (Core Runtime APK Tier)
         var latestTag = ""
         var releaseNotes = ""
         var apkUrl = ""
@@ -116,39 +180,41 @@ class HybridUpdater(
             }
         }
 
-        // 2. Check live JS Tier versions (Pi on npm, Gem & Antigravitly on GitHub main)
-        val latestPi = runCatching {
-            JSONObject(httpGetText(NPM_PI_LATEST_URL)).optString("version", "").trim()
-        }.getOrDefault("")
-        val latestGem = runCatching {
-            JSONObject(httpGetText(GITHUB_GEM_PKG_URL)).optString("version", "").trim()
-        }.getOrDefault("")
-        val latestAntigravitly = runCatching {
-            JSONObject(httpGetText(GITHUB_ANTIGRAVITLY_PKG_URL)).optString("version", "").trim()
-        }.getOrDefault("")
-
-        val enriched = installed.map { p ->
-            when (p.id) {
-                "pi" -> p.copy(latestVersion = latestPi.ifBlank { null })
-                "gem" -> p.copy(latestVersion = latestGem.ifBlank { null })
-                "antigravitly" -> p.copy(latestVersion = latestAntigravitly.ifBlank { null })
-                else -> p
+        // 2. Check all 6 on-phone providers + antigravitly via manage-providers.mjs
+        val latestMap = HashMap<String, String>()
+        var checkJson: JSONObject? = null
+        runCatching {
+            runProviderManager(listOf("check")) { ev ->
+                if (ev.has("latest")) checkJson = ev
+            }
+        }
+        val latestObj = checkJson?.optJSONObject("latest")
+        if (latestObj != null) {
+            val keys = latestObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                latestMap[k] = latestObj.optString(k, "").trim()
             }
         }
 
-        val jsOutdated = enriched.filter { it.tier == UpdateTier.JS_IN_APP && it.hasUpdate }.map { it.id }
+        val enriched = loadInstalledProviders(latestMap = latestMap)
+        val missing = enriched.filter { it.tier == UpdateTier.ON_PHONE && !it.installed }.map { it.id }
+        val outdated = enriched.filter { it.tier == UpdateTier.ON_PHONE && it.hasUpdate }.map { it.id }
         val actionKind = decideUpdateAction(
             installedAppVersion = BuildConfig.VERSION_NAME,
             latestReleaseTag = latestTag,
             apkDownloadUrl = apkUrl,
-            jsOutdatedIds = jsOutdated,
+            missingProviderIds = missing,
+            onPhoneOutdatedIds = outdated,
         )
 
         val summary = when (actionKind) {
             UpdateActionKind.APK_UPDATE_REQUIRED ->
-                "New APK $latestTag available (native providers updated)"
-            UpdateActionKind.JS_ONLY_UPDATE ->
-                "On-phone JS update ready: ${jsOutdated.joinToString(", ")} (no APK needed)"
+                "Core APK update $latestTag available (Node/Git/Paseo runtime updated)"
+            UpdateActionKind.INSTALL_MISSING_PROVIDERS ->
+                "${missing.size} provider(s) not installed yet: ${missing.joinToString(", ")}"
+            UpdateActionKind.ON_PHONE_UPDATE ->
+                "On-phone update ready: ${outdated.joinToString(", ")} (no APK needed)"
             UpdateActionKind.UP_TO_DATE ->
                 "All 6 providers & Paseolly v${BuildConfig.VERSION_NAME} are up to date"
         }
@@ -161,51 +227,56 @@ class HybridUpdater(
             latestReleaseTag = latestTag,
             latestReleaseNotes = releaseNotes,
             apkDownloadUrl = apkUrl,
-            jsOutdatedIds = jsOutdated,
+            onPhoneOutdatedIds = outdated,
+            missingProviderIds = missing,
         )
     }
 
-    /**
-     * Installs latest pure-JS providers (`pi`, `gem`, `antigravitly`) directly into writable
-     * `filesDir/paseo-daemon-overrides/` on-device without needing any APK rebuild.
-     */
-    fun applyJsUpdates(
+    fun installOrUpdateProviders(
         targetIds: List<String>,
-        onProgress: (String) -> Unit,
-    ): List<String> {
+        onProgress: (activeId: String?, step: String, pct: Int) -> Unit,
+    ): ProviderInstallOutcome {
         daemon.ensureRuntimeReadySync()
-        val updated = ArrayList<String>()
-        val versions = readOverridesVersionsJson()
-
-        if ("pi" in targetIds) {
-            onProgress("Updating Pi Agent via npm…")
-            val newVer = updatePiViaNpm()
-            versions.put("pi", newVer)
-            updated.add("Pi ($newVer)")
-        }
-        if ("gem" in targetIds) {
-            onProgress("Updating Gem CLI from GitHub…")
-            val newVer = updateGithubRepoTarball(
-                tarballUrl = GITHUB_GEM_TARBALL_URL,
-                targetDir = File(daemon.overridesDir, "providers/gem"),
-                verifyFile = "bin/gem.mjs",
-            )
-            versions.put("gem", newVer)
-            updated.add("Gem ($newVer)")
-        }
-        if ("antigravitly" in targetIds) {
-            onProgress("Updating Antigravitly plugin from GitHub…")
-            val newVer = updateGithubRepoTarball(
-                tarballUrl = GITHUB_ANTIGRAVITLY_TARBALL_URL,
-                targetDir = File(daemon.overridesDir, "plugins/antigravitly"),
-                verifyFile = "paseo-plugin.json",
-            )
-            versions.put("antigravitly", newVer)
-            updated.add("Antigravitly ($newVer)")
+        val ids = targetIds.ifEmpty { missingProviderIds() }
+        if (ids.isEmpty()) {
+            return ProviderInstallOutcome(0, emptyList(), emptyList())
         }
 
-        saveOverridesVersionsJson(versions)
-        return updated
+        val installedList = ArrayList<String>()
+        val failedList = ArrayList<String>()
+        runProviderManager(listOf("install") + ids) { ev ->
+            when (ev.optString("type")) {
+                "progress" -> {
+                    val id = ev.optString("id", "").ifBlank { null }
+                    val step = ev.optString("step", "Installing…")
+                    val pct = ev.optInt("pct", -1)
+                    onProgress(id, step, pct)
+                }
+                "done" -> {
+                    val id = ev.optString("id", "")
+                    val ver = ev.optString("version", "ok")
+                    if (id.isNotBlank()) {
+                        installedList.add("$id ($ver)")
+                        daemon.refreshProviderLinks()
+                        onProgress(null, "Installed $id ($ver)", 100)
+                    }
+                }
+                "error" -> {
+                    val id = ev.optString("id", "")
+                    val err = ev.optString("error", "failed")
+                    if (id.isNotBlank()) {
+                        failedList.add("$id: ${err.take(60)}")
+                        daemon.appendLog("Provider $id install failed: $err")
+                    }
+                }
+            }
+        }
+        daemon.refreshProviderLinks()
+        return ProviderInstallOutcome(
+            installedCount = installedList.size,
+            installedSummary = installedList,
+            failedSummary = failedList,
+        )
     }
 
     fun downloadApkForInstall(
@@ -261,76 +332,45 @@ class HybridUpdater(
         }
     }
 
-    private fun updatePiViaNpm(): String {
-        val staging = File(daemon.tmpDir, "pi-update-stage")
-        staging.deleteRecursively()
-        staging.mkdirs()
-        File(staging, "package.json").writeText(
-            """{"name":"paseolly-pi-live","private":true,"dependencies":{"@mariozechner/pi-coding-agent":"latest"}}""",
-        )
-        val npmBin = File(daemon.nativeLibDir, "libnpm_bin.so")
-        val pb = ProcessBuilder(
-            npmBin.absolutePath,
-            "install",
-            "--omit=dev",
-            "--omit=optional",
-            "--ignore-scripts",
-            "--no-audit",
-            "--no-fund",
-        )
-        pb.directory(staging)
+    private fun runProviderManager(args: List<String>, onEvent: (JSONObject) -> Unit) {
+        val nodeBin = File(daemon.nativeLibDir, "libnode_bin.so")
+        val script = File(daemon.daemonDir, "scripts/manage-providers.mjs")
+        if (!nodeBin.exists() || !script.exists()) {
+            throw IllegalStateException("Core runtime or manage-providers.mjs missing")
+        }
+        val pb = ProcessBuilder(listOf(nodeBin.absolutePath, script.absolutePath) + args)
+        pb.directory(daemon.workspaceDir)
         daemon.applyDaemonEnvironment(pb.environment())
-        pb.redirectErrorStream(true)
-        val p = pb.start()
-        val out = p.inputStream.bufferedReader().readText()
-        val code = p.waitFor()
-        val cli = File(staging, "node_modules/@mariozechner/pi-coding-agent/dist/cli.js")
-        if (code != 0 || !cli.exists()) {
-            staging.deleteRecursively()
-            throw IllegalStateException("npm update for Pi failed ($code): ${out.takeLast(180)}")
-        }
-        val pkgJson = JSONObject(File(staging, "node_modules/@mariozechner/pi-coding-agent/package.json").readText())
-        val ver = pkgJson.optString("version", "latest")
-        val target = File(daemon.overridesDir, "providers/pi")
-        target.parentFile?.mkdirs()
-        target.deleteRecursively()
-        if (!staging.renameTo(target)) {
-            staging.copyRecursively(target, overwrite = true)
-            staging.deleteRecursively()
-        }
-        return ver
-    }
-
-    private fun updateGithubRepoTarball(
-        tarballUrl: String,
-        targetDir: File,
-        verifyFile: String,
-    ): String {
-        val staging = File(daemon.tmpDir, "gh-stage-${System.currentTimeMillis()}")
-        staging.deleteRecursively()
-        staging.mkdirs()
-        val conn = openHttpGet(tarballUrl)
-        try {
-            GZIPInputStream(BufferedInputStream(conn.inputStream, 65536)).use { gz ->
-                LocalPaseoDaemonManager.extractTar(gz, staging, stripComponents = 1)
+        pb.redirectErrorStream(false)
+        val proc = pb.start()
+        val stderrBuf = StringBuilder()
+        val errThread = Thread {
+            runCatching {
+                BufferedReader(InputStreamReader(proc.errorStream)).use { br ->
+                    var l: String?
+                    while (br.readLine().also { l = it } != null) {
+                        if (stderrBuf.length < 1500) stderrBuf.append(l).append('\n')
+                    }
+                }
             }
-        } finally {
-            conn.disconnect()
+        }.apply { start() }
+
+        BufferedReader(InputStreamReader(proc.inputStream)).use { br ->
+            var line: String?
+            while (br.readLine().also { line = it } != null) {
+                val trimmed = line?.trim().orEmpty()
+                if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+                    runCatching { JSONObject(trimmed) }.onSuccess(onEvent)
+                } else if (trimmed.isNotEmpty()) {
+                    daemon.appendLog("providers: $trimmed")
+                }
+            }
         }
-        if (!File(staging, verifyFile).exists()) {
-            staging.deleteRecursively()
-            throw IllegalStateException("Archive missing $verifyFile")
+        val code = proc.waitFor()
+        runCatching { errThread.join(1000L) }
+        if (code != 0 && stderrBuf.isNotEmpty()) {
+            throw IllegalStateException("manage-providers exited $code: ${stderrBuf.toString().trim().take(180)}")
         }
-        val ver = runCatching {
-            JSONObject(File(staging, "package.json").readText()).optString("version", "latest")
-        }.getOrDefault("latest")
-        targetDir.parentFile?.mkdirs()
-        targetDir.deleteRecursively()
-        if (!staging.renameTo(targetDir)) {
-            staging.copyRecursively(targetDir, overwrite = true)
-            staging.deleteRecursively()
-        }
-        return ver
     }
 
     private fun readBundledVersionsJson(): JSONObject = runCatching {
@@ -341,11 +381,6 @@ class HybridUpdater(
         val f = File(daemon.overridesDir, "versions.json")
         if (!f.exists()) return JSONObject()
         return runCatching { JSONObject(f.readText()) }.getOrElse { JSONObject() }
-    }
-
-    private fun saveOverridesVersionsJson(obj: JSONObject) {
-        daemon.overridesDir.mkdirs()
-        File(daemon.overridesDir, "versions.json").writeText(obj.toString(2) + "\n")
     }
 
     private fun openHttpGet(urlStr: String): HttpURLConnection {
@@ -388,11 +423,7 @@ class HybridUpdater(
     companion object {
         const val GITHUB_REPO = "iolmoapp/paseolly"
         const val GITHUB_LATEST_RELEASE_API = "https://api.github.com/repos/$GITHUB_REPO/releases/latest"
-        const val NPM_PI_LATEST_URL = "https://registry.npmjs.org/@mariozechner/pi-coding-agent/latest"
-        const val GITHUB_GEM_PKG_URL = "https://raw.githubusercontent.com/iolmoapp/gem/main/package.json"
-        const val GITHUB_GEM_TARBALL_URL = "https://codeload.github.com/iolmoapp/gem/tar.gz/refs/heads/main"
-        const val GITHUB_ANTIGRAVITLY_PKG_URL = "https://raw.githubusercontent.com/iolmoapp/antigravitly/main/package.json"
-        const val GITHUB_ANTIGRAVITLY_TARBALL_URL = "https://codeload.github.com/iolmoapp/antigravitly/tar.gz/refs/heads/main"
+        val ON_PHONE_PROVIDER_IDS = listOf("gem", "claude", "pi", "opencode", "codex", "agy")
 
         /** Returns >0 if a > b, <0 if a < b, 0 if equal (strips leading 'v' and pre-release suffix). */
         fun compareSemver(a: String, b: String): Int {
@@ -413,14 +444,15 @@ class HybridUpdater(
         }
 
         /**
-         * Decides between APK update (native tier changed), fast on-phone JS update (only JS tier changed),
-         * or UP_TO_DATE.
+         * Decides between Core APK update (only when core runtime changed), installing missing
+         * on-phone harnesses, updating on-phone harnesses/plugins, or UP_TO_DATE.
          */
         fun decideUpdateAction(
             installedAppVersion: String,
             latestReleaseTag: String,
             apkDownloadUrl: String,
-            jsOutdatedIds: List<String>,
+            missingProviderIds: List<String>,
+            onPhoneOutdatedIds: List<String>,
         ): UpdateActionKind {
             if (latestReleaseTag.isNotBlank() &&
                 apkDownloadUrl.isNotBlank() &&
@@ -428,8 +460,11 @@ class HybridUpdater(
             ) {
                 return UpdateActionKind.APK_UPDATE_REQUIRED
             }
-            if (jsOutdatedIds.isNotEmpty()) {
-                return UpdateActionKind.JS_ONLY_UPDATE
+            if (missingProviderIds.isNotEmpty()) {
+                return UpdateActionKind.INSTALL_MISSING_PROVIDERS
+            }
+            if (onPhoneOutdatedIds.isNotEmpty()) {
+                return UpdateActionKind.ON_PHONE_UPDATE
             }
             return UpdateActionKind.UP_TO_DATE
         }

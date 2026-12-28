@@ -61,6 +61,7 @@ class LocalPaseoDaemonManager(
     val nativeLibDir = File(context.applicationInfo.nativeLibraryDir)
     val daemonDir = File(context.filesDir, "paseo-daemon")
     val overridesDir = File(context.filesDir, "paseo-daemon-overrides")
+    val overridesBinDir = File(overridesDir, "bin")
     val binDir = File(daemonDir, "bin")
     private val gitCoreDir = File(daemonDir, "git-core")
     val paseoHomeDir = File(context.filesDir, "paseo-home")
@@ -342,6 +343,10 @@ class LocalPaseoDaemonManager(
         ensureSymlinks()
     }
 
+    fun refreshProviderLinks() {
+        ensureSymlinks()
+    }
+
     private fun ensureRuntimeExtracted() {
         val desiredVersion = runCatching {
             context.assets.open("paseo-daemon/runtime-version.txt").bufferedReader().use { it.readText().trim() }
@@ -352,7 +357,7 @@ class LocalPaseoDaemonManager(
             return
         }
 
-        emitStatus(LocalDaemonState.EXTRACTING, "Unpacking Paseo runtime (first launch ~15s)…")
+        emitStatus(LocalDaemonState.EXTRACTING, "Unpacking Paseo core runtime (~10s)…")
         appendLog("Extracting runtime.tgz ($desiredVersion)…")
         daemonDir.deleteRecursively()
         daemonDir.mkdirs()
@@ -363,11 +368,8 @@ class LocalPaseoDaemonManager(
             }
         }
         versionStamp.writeText(desiredVersion)
-        // Clear any older JS overrides whenever a newer APK runtime is installed so bundled updates win cleanly.
-        if (existingVersion != null && existingVersion != desiredVersion) {
-            overridesDir.deleteRecursively()
-        }
-        appendLog("Extracted Paseo runtime ($desiredVersion)")
+        // Preserve overridesDir across APK updates so user's auto-installed AI providers are kept.
+        appendLog("Extracted Paseo core runtime ($desiredVersion)")
     }
 
     private fun ensureSymlinks() {
@@ -380,25 +382,21 @@ class LocalPaseoDaemonManager(
         workspaceDir.mkdirs()
         tmpDir.mkdirs()
         overridesDir.mkdirs()
+        overridesBinDir.mkdirs()
 
-        val toolTargets = listOf(
+        // Core APK binaries (cannot self-bootstrap without already being in nativeLibraryDir)
+        val coreTools = listOf(
             "node" to "libnode_bin.so",
             "npm" to "libnpm_bin.so",
             "npx" to "libnpx_bin.so",
             "paseo" to "libpaseo_bin.so",
             "esbuild" to "libesbuild.so",
             "git" to "libgit_bin.so",
-            "bun" to "libbun_bin.so",
             "rg" to "librg_bin.so",
-            "claude" to "libclaude_bin.so",
-            "codex" to "libcodex_bin.so",
-            "opencode" to "libopencode_bin.so",
-            "pi" to "libpi_bin.so",
-            "agy" to "libagy_bin.so",
-            "gem" to "libgem_bin.so",
+            "xz" to "libxz_bin.so",
         )
         val links = ArrayList<Pair<File, File>>()
-        for ((name, libName) in toolTargets) {
+        for ((name, libName) in coreTools) {
             val target = File(nativeLibDir, libName)
             links.add(File(binDir, name) to target)
             links.add(File(localBinDir, name) to target)
@@ -406,28 +404,20 @@ class LocalPaseoDaemonManager(
         links.add(File(gitCoreDir, "git-remote-https") to File(nativeLibDir, "libgit_remote_https.so"))
         links.add(File(gitCoreDir, "git-remote-http") to File(nativeLibDir, "libgit_remote_https.so"))
 
-        // Point ~/.local/share/gem to override dir if updated on-device, else bundled gem dir.
-        val gemOverride = File(overridesDir, "providers/gem")
-        val gemDir = if (File(gemOverride, "bin/gem.mjs").exists()) gemOverride else File(daemonDir, "providers/gem")
-        if (gemDir.exists()) {
-            links.add(File(localShareDir, "gem") to gemDir)
+        // Auto-installed on-phone provider binaries & wrappers (claude, codex, opencode, bun, pi, agy, gem)
+        val providerBins = listOf("claude", "codex", "opencode", "bun", "pi", "agy", "gem")
+        for (name in providerBins) {
+            val target = File(overridesBinDir, name)
+            if (target.exists()) {
+                links.add(File(binDir, name) to target)
+                links.add(File(localBinDir, name) to target)
+            }
         }
 
-        // Link OpenCode's Android ARM64 native ELFs back into providers/opencode/ (targetSdk 35 W^X compliant).
-        val opencodeDir = File(daemonDir, "providers/opencode")
-        val nativeLinksFile = File(opencodeDir, ".native-links.json")
-        if (nativeLinksFile.exists()) {
-            runCatching {
-                val mapObj = JSONObject(nativeLinksFile.readText())
-                val keys = mapObj.keys()
-                while (keys.hasNext()) {
-                    val fileName = keys.next()
-                    val libName = mapObj.optString(fileName, "")
-                    if (fileName.isNotBlank() && libName.isNotBlank()) {
-                        links.add(File(opencodeDir, fileName) to File(nativeLibDir, libName))
-                    }
-                }
-            }.onFailure { Log.w(TAG, "Failed reading opencode .native-links.json: ${it.message}") }
+        // Point ~/.local/share/gem at the on-phone Gem CLI directory when installed
+        val gemDir = File(overridesDir, "providers/gem")
+        if (File(gemDir, "bin/gem.mjs").exists()) {
+            links.add(File(localShareDir, "gem") to gemDir)
         }
 
         for ((link, target) in links) {
@@ -511,12 +501,12 @@ class LocalPaseoDaemonManager(
         env["GIT_SSL_CAINFO"] = certPath
         env["GIT_EXEC_PATH"] = gitCoreDir.absolutePath
         env["GIT_TEMPLATE_DIR"] = File(daemonDir, "git-templates").absolutePath
-        env["ANTIGRAVITLY_GEM_BIN"] = File(binDir, "gem").absolutePath
+        env["ANTIGRAVITLY_GEM_BIN"] = File(overridesBinDir, "gem").absolutePath
         env["ANTIGRAVITLY_NODE_BIN"] = File(binDir, "node").absolutePath
         env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
         env["OPENCODE_PTY_SOCKET_DIR"] = tmpDir.absolutePath
         env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
-        env["PATH"] = "${binDir.absolutePath}:${localBinDir.absolutePath}:/system/bin:/vendor/bin"
+        env["PATH"] = "${overridesBinDir.absolutePath}:${binDir.absolutePath}:${localBinDir.absolutePath}:/system/bin:/vendor/bin"
         env["SHELL"] = "/system/bin/sh"
         env["NODE_OPTIONS"] = "--max-old-space-size=768"
     }

@@ -1,4 +1,4 @@
-name: 2-Tier Auto-Update APK (Native Tier Only)
+name: 2-Tier Auto-Update APK (Core Runtime Only)
 
 on:
   schedule:
@@ -70,7 +70,7 @@ jobs:
           unzip -q /tmp/gradle.zip -d /tmp/gradle-dist
           echo "/tmp/gradle-dist/gradle-8.11.1/bin" >> "$GITHUB_PATH"
 
-      - name: Stage latest embedded ARM64 Paseo daemon & 6 providers
+      - name: Stage lean core ARM64 Paseo runtime
         run: node scripts/prepare-embedded-paseo.mjs
 
       - name: Bump version in build.gradle.kts
@@ -126,5 +126,5 @@ jobs:
           gh release create "v${NEXT_VER}" \
             "/tmp/Paseolly-v${NEXT_VER}.apk" \
             "native-versions.json" \
-            --title "Paseolly v${NEXT_VER} — Auto-Updated Native Providers" \
-            --notes "Automated native-tier rebuild triggered by: **${SUMMARY}**.\n\nPure-JS providers (\`pi\`, \`gem\`, \`antigravitly\`) also updated to latest in this bundle and continue updating directly on-device via Paseolly's 2-Tier Hybrid Updater."
+            --title "Paseolly v${NEXT_VER} — Core Runtime Update" \
+            --notes "Automated lean APK rebuild triggered by core runtime change: **${SUMMARY}**.\n\nAll 6 AI providers (\`claude\`, \`codex\`, \`opencode\`, \`pi\`, \`agy\`, \`gem\`) and \`antigravitly\` auto-install on first open and auto-update directly on-phone."

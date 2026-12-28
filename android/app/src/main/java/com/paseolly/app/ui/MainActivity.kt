@@ -41,6 +41,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.paseolly.app.BuildConfig
@@ -442,11 +443,11 @@ class MainActivity : AppCompatActivity() {
         keepCard.addView(bootRow, marginLp(top = 8))
         col.addView(keepCard)
 
-        // 4. 6 Pre-Installed Providers & 2-Tier Hybrid Auto-Updater Card
+        // 4. Providers (Auto-Installed on Open) & 2-Tier Hybrid Auto-Updater Card
         val updCard = makeCard(topMarginDp = 12)
-        updCard.addView(makeSectionLabel("PRE-INSTALLED PROVIDERS & 2-TIER UPDATER"))
+        updCard.addView(makeSectionLabel("PROVIDERS & 2-TIER AUTO-UPDATER"))
         tvUpdaterSummary = TextView(this).apply {
-            text = "JS providers update on-phone; native binaries trigger CI APK updates only when needed."
+            text = "Core daemon pre-installed; all 6 AI providers auto-install & update on-phone."
             textSize = 12f
             setTextColor(COLOR_MUTED)
             setPadding(0, dp(5), 0, dp(10))
@@ -537,13 +538,12 @@ class MainActivity : AppCompatActivity() {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             val batteryOk = runCatching { pm.isIgnoringBatteryOptimizations(packageName) }.getOrDefault(st.batteryUnrestricted)
             val autostartOk = st.settings.autostartConfigured
-            val notifOk = Build.VERSION.SDK_INT < 33 ||
-                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+            val notifOk = NotificationManagerCompat.from(this).areNotificationsEnabled()
             styleStatusButton(btnBattery, "Battery", active = batteryOk)
             styleStatusButton(btnAutostart, "Autostart", active = autostartOk)
             styleStatusButton(btnNotifs, "Notifs", active = notifOk)
 
-            // 2-Tier Hybrid Updater UI
+            // 2-Tier Hybrid Updater & On-Phone Auto-Installer UI
             val u = st.updateState
             tvUpdaterSummary.text = u.summary
             tvUpdaterSummary.setTextColor(if (u.error.isNotBlank()) COLOR_WHITE else COLOR_MUTED)
@@ -554,17 +554,22 @@ class MainActivity : AppCompatActivity() {
                 u.updating -> {
                     btnApplyUpdate.visibility = View.VISIBLE
                     btnApplyUpdate.isEnabled = false
-                    btnApplyUpdate.text = if (u.progressPercent >= 0) "Downloading ${u.progressPercent}%" else "Updating…"
+                    btnApplyUpdate.text = if (u.progressPercent >= 0) "Installing ${u.progressPercent}%" else "Installing…"
                 }
                 u.actionKind == UpdateActionKind.APK_UPDATE_REQUIRED -> {
                     btnApplyUpdate.visibility = View.VISIBLE
                     btnApplyUpdate.isEnabled = true
                     btnApplyUpdate.text = "Install ${u.latestReleaseTag}"
                 }
-                u.actionKind == UpdateActionKind.JS_ONLY_UPDATE -> {
+                u.actionKind == UpdateActionKind.INSTALL_MISSING_PROVIDERS -> {
                     btnApplyUpdate.visibility = View.VISIBLE
                     btnApplyUpdate.isEnabled = true
-                    btnApplyUpdate.text = "Update JS (${u.jsOutdatedIds.size})"
+                    btnApplyUpdate.text = "Install (${u.missingProviderIds.size})"
+                }
+                u.actionKind == UpdateActionKind.ON_PHONE_UPDATE -> {
+                    btnApplyUpdate.visibility = View.VISIBLE
+                    btnApplyUpdate.isEnabled = true
+                    btnApplyUpdate.text = "Update (${u.onPhoneOutdatedIds.size})"
                 }
                 else -> {
                     btnApplyUpdate.visibility = View.GONE
@@ -603,31 +608,43 @@ class MainActivity : AppCompatActivity() {
                     ellipsize = TextUtils.TruncateAt.END
                 },
             )
-            val verText = buildString {
-                append(p.installedVersion)
-                if (p.overriddenOnDevice) append(" (on-phone)")
-                if (p.hasUpdate) append(" → ${p.latestVersion}")
+            val verText = when {
+                p.installing && p.detail.isNotBlank() -> p.detail
+                p.installing -> "Installing…"
+                !p.installed -> "Auto-installs on phone"
+                else -> buildString {
+                    append(p.installedVersion)
+                    if (p.hasUpdate) append(" → ${p.latestVersion}")
+                }
             }
             leftCol.addView(
                 TextView(this).apply {
                     text = verText
                     textSize = 11.5f
                     typeface = Typeface.MONOSPACE
-                    setTextColor(if (p.hasUpdate) COLOR_WHITE else COLOR_MUTED)
+                    setTextColor(if (p.hasUpdate || p.installing) COLOR_WHITE else COLOR_MUTED)
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
                 },
             )
+            val highlight = p.hasUpdate || p.installing
+            val badgeLabel = when {
+                p.installing -> "INSTALLING"
+                !p.installed -> "PENDING"
+                p.hasUpdate -> "UPDATE"
+                p.tier == UpdateTier.CORE_APK -> "CORE · APK"
+                else -> "ON-PHONE"
+            }
             val tierBadge = TextView(this).apply {
-                text = if (p.tier == UpdateTier.JS_IN_APP) "JS · PHONE" else "NATIVE · CI"
+                text = badgeLabel
                 textSize = 9.5f
                 typeface = Typeface.DEFAULT_BOLD
                 letterSpacing = 0.06f
-                setTextColor(if (p.hasUpdate) COLOR_BG else COLOR_MUTED)
+                setTextColor(if (highlight) COLOR_BG else COLOR_MUTED)
                 setPadding(dp(8), dp(4), dp(8), dp(4))
                 background = makeRoundedRect(
-                    fillColor = if (p.hasUpdate) COLOR_WHITE else COLOR_SURFACE,
-                    strokeColor = if (p.hasUpdate) COLOR_WHITE else COLOR_BORDER_STRONG,
+                    fillColor = if (highlight) COLOR_WHITE else COLOR_SURFACE,
+                    strokeColor = if (highlight) COLOR_WHITE else COLOR_BORDER_STRONG,
                     radiusDp = 99,
                 )
             }
@@ -640,9 +657,13 @@ class MainActivity : AppCompatActivity() {
     private fun onApplyUpdateClicked() {
         val u = latestState.updateState
         when (u.actionKind) {
-            UpdateActionKind.JS_ONLY_UPDATE -> {
-                toast("Updating JS providers on-phone (no APK needed)…")
-                PaseoDaemonService.instance?.runJsProvidersUpdate { _, msg -> toast(msg) }
+            UpdateActionKind.INSTALL_MISSING_PROVIDERS -> {
+                toast("Installing missing AI providers on-phone…")
+                PaseoDaemonService.instance?.installMissingProviders { _, msg -> toast(msg) }
+            }
+            UpdateActionKind.ON_PHONE_UPDATE -> {
+                toast("Updating providers on-phone (no APK needed)…")
+                PaseoDaemonService.instance?.runOnPhoneProvidersUpdate { _, msg -> toast(msg) }
             }
             UpdateActionKind.APK_UPDATE_REQUIRED -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
@@ -763,12 +784,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openNotificationSettings() {
-        if (Build.VERSION.SDK_INT >= 33 &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            return
-        }
         runCatching {
             startActivity(
                 Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {

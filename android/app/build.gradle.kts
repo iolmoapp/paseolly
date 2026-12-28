@@ -32,13 +32,20 @@ android {
     defaultConfig {
         applicationId = "com.paseolly.app"
         minSdk = 26
-        targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        // Termux SELinux model (untrusted_app_27): allows execve() on auto-installed ARM64 AI CLIs in filesDir,
+        // keeping the APK ~5x smaller (~80 MB vs 400 MB) while clearing Android 15/16's min targetSdk 24 check.
+        @Suppress("ExpiredTargetSdkVersion")
+        targetSdk = 28
+        versionCode = 2
+        versionName = "1.1.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
+    }
+
+    lint {
+        disable += setOf("ExpiredTargetSdkVersion")
     }
 
     signingConfigs {
@@ -49,6 +56,9 @@ android {
                 storePassword = releaseSigningProps.getProperty("storePassword")
                 keyAlias = releaseSigningProps.getProperty("keyAlias")
                 keyPassword = releaseSigningProps.getProperty("keyPassword")
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
             }
         }
     }
@@ -60,7 +70,7 @@ android {
 
     packaging {
         jniLibs {
-            // Required so nativeLibraryDir contains executable ARM64 binaries under targetSdk 35 W^X.
+            // Keep core ARM64 binaries (node, git, rg, xz, esbuild) extracted to nativeLibraryDir.
             useLegacyPackaging = true
         }
     }

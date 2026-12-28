@@ -17,6 +17,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.paseolly.app.R
 import com.paseolly.app.config.PaseollySettings
 import com.paseolly.app.config.PaseollySettingsStore
@@ -25,6 +26,7 @@ import com.paseolly.app.daemon.LocalDaemonStatus
 import com.paseolly.app.daemon.LocalPaseoDaemonManager
 import com.paseolly.app.ui.MainActivity
 import com.paseolly.app.updater.HybridUpdater
+import com.paseolly.app.updater.UpdateActionKind
 import com.paseolly.app.updater.UpdateCheckResult
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -58,6 +60,8 @@ class PaseoDaemonService : Service() {
     private lateinit var powerManager: PowerManager
     private lateinit var alarmManager: AlarmManager
     private var isForegroundActive = false
+    @Volatile private var autoInstallAttempted = false
+    @Volatile private var providerOpRunning = false
 
     private val notificationWatchdogRunnable = object : Runnable {
         override fun run() {
@@ -91,10 +95,15 @@ class PaseoDaemonService : Service() {
             if (currentState().settings.daemonEnabled) {
                 refreshNotification()
             }
+            if (dStatus.state == LocalDaemonState.RUNNING && !autoInstallAttempted) {
+                autoInstallAttempted = true
+                autoInstallMissingProvidersIfNeeded()
+            }
             PaseoDaemonTileService.requestTileUpdate(this)
         }
         updater = HybridUpdater(this, daemon)
 
+        val initialMissing = updater.missingProviderIds()
         updateState {
             copy(
                 settings = loaded,
@@ -106,17 +115,26 @@ class PaseoDaemonService : Service() {
                     relayEnabled = loaded.relayEnabled,
                 ),
                 batteryUnrestricted = queryBatteryUnrestricted(),
-                updateState = UpdateCheckResult(providers = updater.loadInstalledProviders()),
+                updateState = UpdateCheckResult(
+                    actionKind = if (initialMissing.isNotEmpty()) {
+                        UpdateActionKind.INSTALL_MISSING_PROVIDERS
+                    } else {
+                        UpdateActionKind.UP_TO_DATE
+                    },
+                    summary = if (initialMissing.isNotEmpty()) {
+                        "Auto-installing ${initialMissing.size} AI providers on-phone once daemon boots…"
+                    } else {
+                        "All 6 AI providers ready on-phone · Tap Check Updates anytime"
+                    },
+                    providers = updater.loadInstalledProviders(),
+                    missingProviderIds = initialMissing,
+                ),
             )
         }
 
         runCatching {
             val f = IntentFilter(ACTION_NOTIFICATION_DISMISSED)
-            if (Build.VERSION.SDK_INT >= 33) {
-                registerReceiver(notifDismissReceiver, f, RECEIVER_NOT_EXPORTED)
-            } else {
-                registerReceiver(notifDismissReceiver, f)
-            }
+            ContextCompat.registerReceiver(this, notifDismissReceiver, f, ContextCompat.RECEIVER_NOT_EXPORTED)
         }
 
         ensureNotificationChannel()
@@ -265,15 +283,45 @@ class PaseoDaemonService : Service() {
         }
     }
 
-    // --- 2-Tier Hybrid Updater API ---
+    // --- On-Phone Auto-Installer & 2-Tier Hybrid Updater API ---
+
+    private fun autoInstallMissingProvidersIfNeeded() {
+        val missing = updater.missingProviderIds()
+        if (missing.isEmpty() || providerOpRunning) return
+        runOnPhoneProviderInstall(missing, label = "Auto-installing ${missing.size} AI providers…") { _, _ -> }
+    }
+
+    fun installMissingProviders(onDone: (Boolean, String) -> Unit = { _, _ -> }) {
+        val missing = updater.missingProviderIds()
+        if (missing.isEmpty()) {
+            val refreshed = updater.loadInstalledProviders()
+            updateState {
+                copy(
+                    updateState = updateState.copy(
+                        actionKind = UpdateActionKind.UP_TO_DATE,
+                        missingProviderIds = emptyList(),
+                        providers = refreshed,
+                        summary = "All 6 AI providers are installed on-phone",
+                    ),
+                )
+            }
+            onDone(true, "All 6 providers already installed")
+            return
+        }
+        runOnPhoneProviderInstall(missing, label = "Installing ${missing.size} missing providers…", onDone = onDone)
+    }
 
     fun checkForUpdates(onDone: (UpdateCheckResult) -> Unit = {}) {
+        if (providerOpRunning) {
+            onDone(currentState().updateState)
+            return
+        }
         updateState {
             copy(
                 updateState = updateState.copy(
                     checking = true,
                     error = "",
-                    summary = "Checking GitHub Releases (native) & npm/GitHub (JS)…",
+                    summary = "Checking all 6 on-phone providers & Core APK…",
                 ),
             )
         }
@@ -290,52 +338,106 @@ class PaseoDaemonService : Service() {
         }
     }
 
-    fun runJsProvidersUpdate(onDone: (Boolean, String) -> Unit) {
-        val ids = currentState().updateState.jsOutdatedIds.ifEmpty { listOf("pi", "gem", "antigravitly") }
+    fun runOnPhoneProvidersUpdate(onDone: (Boolean, String) -> Unit) {
+        val cur = currentState().updateState
+        val ids = (cur.missingProviderIds + cur.onPhoneOutdatedIds)
+            .distinct()
+            .ifEmpty { HybridUpdater.ON_PHONE_PROVIDER_IDS + "antigravitly" }
+        runOnPhoneProviderInstall(ids, label = "Updating ${ids.size} provider(s) on-phone…", onDone = onDone)
+    }
+
+    private fun runOnPhoneProviderInstall(
+        ids: List<String>,
+        label: String,
+        onDone: (Boolean, String) -> Unit,
+    ) {
+        if (providerOpRunning) {
+            onDone(false, "Provider install already in progress")
+            return
+        }
+        providerOpRunning = true
         updateState {
             copy(
                 updateState = updateState.copy(
                     updating = true,
+                    progressPercent = 0,
                     error = "",
-                    summary = "Updating JS providers on-device…",
+                    summary = label,
                 ),
             )
         }
         scope.launch {
             val res = runCatching {
-                val updated = updater.applyJsUpdates(ids) { step ->
-                    updateState { copy(updateState = updateState.copy(summary = step)) }
+                val outcome = updater.installOrUpdateProviders(ids) { activeId, step, pct ->
+                    val rows = updater.loadInstalledProviders(activeId = activeId, activeStep = step)
+                    updateState {
+                        copy(
+                            updateState = updateState.copy(
+                                updating = true,
+                                progressPercent = pct,
+                                summary = step,
+                                providers = rows,
+                            ),
+                        )
+                    }
                 }
-                if (currentState().settings.daemonEnabled) {
+                if (outcome.installedCount > 0 && currentState().settings.daemonEnabled) {
                     daemon.restart()
                 }
+                val remainingMissing = updater.missingProviderIds()
                 val refreshed = updater.loadInstalledProviders()
-                val msg = if (updated.isEmpty()) "No JS updates needed" else "Updated on-phone: ${updated.joinToString(", ")}"
+                val msg = when {
+                    outcome.failedSummary.isNotEmpty() && outcome.installedSummary.isNotEmpty() ->
+                        "Installed ${outcome.installedCount}; failed: ${outcome.failedSummary.joinToString(", ")}"
+                    outcome.failedSummary.isNotEmpty() ->
+                        "Failed: ${outcome.failedSummary.joinToString(", ")}"
+                    outcome.installedSummary.isNotEmpty() ->
+                        "Ready on-phone: ${outcome.installedSummary.joinToString(", ")}"
+                    else -> "All 6 AI providers are up to date"
+                }
+                val nextKind = if (remainingMissing.isNotEmpty()) {
+                    UpdateActionKind.INSTALL_MISSING_PROVIDERS
+                } else {
+                    UpdateActionKind.UP_TO_DATE
+                }
                 updateState {
                     copy(
                         updateState = updateState.copy(
+                            actionKind = nextKind,
                             updating = false,
-                            jsOutdatedIds = emptyList(),
+                            progressPercent = -1,
+                            missingProviderIds = remainingMissing,
+                            onPhoneOutdatedIds = emptyList(),
                             providers = refreshed,
                             summary = msg,
-                            error = "",
+                            error = if (outcome.failedSummary.isNotEmpty()) msg else "",
                         ),
                     )
                 }
-                true to msg
+                (outcome.failedSummary.isEmpty()) to msg
             }.getOrElse { err ->
-                val msg = err.message ?: "JS update failed"
+                val msg = err.message ?: "Provider install failed"
+                val remainingMissing = updater.missingProviderIds()
                 updateState {
                     copy(
                         updateState = updateState.copy(
+                            actionKind = if (remainingMissing.isNotEmpty()) {
+                                UpdateActionKind.INSTALL_MISSING_PROVIDERS
+                            } else {
+                                updateState.actionKind
+                            },
                             updating = false,
+                            progressPercent = -1,
+                            missingProviderIds = remainingMissing,
+                            providers = updater.loadInstalledProviders(),
                             error = msg,
-                            summary = "Update failed: ${msg.take(100)}",
+                            summary = "Provider setup failed: ${msg.take(90)}",
                         ),
                     )
                 }
                 false to msg
             }
+            providerOpRunning = false
             mainHandler.post { onDone(res.first, res.second) }
         }
     }
@@ -468,14 +570,18 @@ class PaseoDaemonService : Service() {
     private fun startForegroundCompat(forceNotify: Boolean = false) {
         val notif = buildNotification()
         if (!isForegroundActive) {
-            runCatching {
+            val started = runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
                 } else {
                     startForeground(NOTIF_ID, notif)
                 }
-                isForegroundActive = true
-            }
+                true
+            }.recoverCatching {
+                startForeground(NOTIF_ID, notif)
+                true
+            }.getOrDefault(false)
+            if (started) isForegroundActive = true
         } else if (forceNotify) {
             runCatching {
                 val nm = getSystemService(NotificationManager::class.java)
