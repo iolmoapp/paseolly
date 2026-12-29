@@ -764,6 +764,31 @@ function readElfNeeded(filePath) {
   }
 }
 
+function buildEnvPreamble() {
+  const fallbackLib = LIB_DIR;
+  const fallbackDaemon = DAEMON_DIR;
+  return [
+    `LIB_DIR="\${PASEOLLY_LIB_DIR:-${fallbackLib}}"`,
+    `DAEMON_DIR="\${PASEOLLY_DAEMON_DIR:-${fallbackDaemon}}"`,
+    `[ -n "$LIB_DIR" ] && export LD_LIBRARY_PATH="$LIB_DIR\${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"`,
+    `if [ -z "$OPENSSL_CONF" ]; then`,
+    `  if [ -n "$DAEMON_DIR" ] && [ -f "$DAEMON_DIR/openssl.cnf" ]; then export OPENSSL_CONF="$DAEMON_DIR/openssl.cnf"; else export OPENSSL_CONF="/dev/null"; fi`,
+    `fi`,
+    `[ -z "$SSL_CERT_FILE" ] && [ -n "$DAEMON_DIR" ] && [ -f "$DAEMON_DIR/cert.pem" ] && export SSL_CERT_FILE="$DAEMON_DIR/cert.pem"`,
+    `[ -z "$NODE_EXTRA_CA_CERTS" ] && [ -n "$DAEMON_DIR" ] && [ -f "$DAEMON_DIR/cert.pem" ] && export NODE_EXTRA_CA_CERTS="$DAEMON_DIR/cert.pem"`,
+  ].join("\n");
+}
+
+function buildNodeExecLine(scriptPath) {
+  return [
+    buildEnvPreamble(),
+    `NODE_BIN="$LIB_DIR/libnode_bin.so"`,
+    `[ ! -x "$NODE_BIN" ] && NODE_BIN="${getNodeBinary()}"`,
+    `exec "$NODE_BIN" "${scriptPath}" "$@"`,
+    "",
+  ].join("\n");
+}
+
 function writeWrapper(binName, scriptBody) {
   fs.mkdirSync(OVERRIDES_BIN_DIR, { recursive: true });
   const dst = path.join(OVERRIDES_BIN_DIR, binName);
@@ -825,10 +850,7 @@ async function installGem() {
       fs.symlinkSync(target, gemLink);
     } catch {}
 
-    writeWrapper(
-      "gem",
-      `NODE_BIN="${getNodeBinary()}"\nexec "$NODE_BIN" "${path.join(target, "bin/gem.mjs")}" "$@"\n`,
-    );
+    writeWrapper("gem", buildNodeExecLine(path.join(target, "bin/gem.mjs")));
     saveProviderVersion("gem", ver);
     emit({ type: "done", id, version: ver });
     return ver;
@@ -858,10 +880,7 @@ async function installClaude() {
     }
     const target = path.join(OVERRIDES_DIR, "providers/claude");
     replaceDirAtomic(stage, target);
-    writeWrapper(
-      "claude",
-      `NODE_BIN="${getNodeBinary()}"\nexec "$NODE_BIN" "${path.join(target, "cli.js")}" "$@"\n`,
-    );
+    writeWrapper("claude", buildNodeExecLine(path.join(target, "cli.js")));
     saveProviderVersion("claude", CLAUDE_CODE_VERSION);
     emit({ type: "done", id, version: CLAUDE_CODE_VERSION });
     return CLAUDE_CODE_VERSION;
@@ -916,7 +935,7 @@ async function installPi() {
     replaceDirAtomic(stage, target);
     writeWrapper(
       "pi",
-      `NODE_BIN="${getNodeBinary()}"\nexec "$NODE_BIN" "${path.join(target, "node_modules/@mariozechner/pi-coding-agent/dist/cli.js")}" "$@"\n`,
+      buildNodeExecLine(path.join(target, "node_modules/@mariozechner/pi-coding-agent/dist/cli.js")),
     );
     saveProviderVersion("pi", ver);
     emit({ type: "done", id, version: ver });
@@ -933,7 +952,9 @@ async function installCodex() {
   if (!rec?.Filename) throw new Error("Termux package codex not found");
   const ver = String(rec.Version || "latest").split("-")[0];
   const debPath = path.join(TMP_DIR, `codex-${process.pid}.deb`);
-  const tmpBin = path.join(OVERRIDES_BIN_DIR, `codex.tmp.${process.pid}`);
+  const codexDir = path.join(OVERRIDES_DIR, "providers/codex");
+  const tmpBin = path.join(codexDir, `codex.tmp.${process.pid}`);
+  fs.mkdirSync(codexDir, { recursive: true });
   fs.mkdirSync(OVERRIDES_BIN_DIR, { recursive: true });
   try {
     emit({ type: "progress", id, step: `Downloading Codex ${ver}…`, pct: 5 });
@@ -948,8 +969,9 @@ async function installCodex() {
     emit({ type: "progress", id, step: `Patching Codex ${ver} for Android…`, pct: 97 });
     patchElfInPlace(tmpBin, { patchShell: true });
     fs.chmodSync(tmpBin, 0o755);
-    const dst = path.join(OVERRIDES_BIN_DIR, "codex");
-    fs.renameSync(tmpBin, dst);
+    const binDst = path.join(codexDir, "codex");
+    fs.renameSync(tmpBin, binDst);
+    writeWrapper("codex", `${buildEnvPreamble()}\nexec "${binDst}" "$@"\n`);
     saveProviderVersion("codex", ver);
     emit({ type: "done", id, version: ver });
     return ver;
@@ -971,16 +993,18 @@ async function installOpenCode() {
 
   const bunDeb = path.join(TMP_DIR, `bun-${process.pid}.deb`);
   const ocDeb = path.join(TMP_DIR, `opencode-${process.pid}.deb`);
-  const tmpBun = path.join(OVERRIDES_BIN_DIR, `bun.tmp.${process.pid}`);
+  const bunDir = path.join(OVERRIDES_DIR, "providers/bun");
+  const tmpBun = path.join(bunDir, `bun.tmp.${process.pid}`);
   const stageOc = path.join(TMP_DIR, `stage-opencode-${process.pid}`);
+  fs.mkdirSync(bunDir, { recursive: true });
   fs.mkdirSync(OVERRIDES_BIN_DIR, { recursive: true });
   fs.rmSync(stageOc, { recursive: true, force: true });
   fs.mkdirSync(stageOc, { recursive: true });
 
   try {
     const installed = readInstalledVersions();
-    const bunDst = path.join(OVERRIDES_BIN_DIR, "bun");
-    if (!fs.existsSync(bunDst) || installed.bun !== bunVer) {
+    const bunBinDst = path.join(bunDir, "bun");
+    if (!fs.existsSync(bunBinDst) || installed.bun !== bunVer) {
       emit({ type: "progress", id, step: `Downloading Bun ${bunVer} (for OpenCode)…`, pct: 5 });
       await downloadToFile(`${TERMUX_BASE}/${bunRec.Filename}`, bunDeb, { id, label: `Bun ${bunVer}` });
       emit({ type: "progress", id, step: `Unpacking Bun ${bunVer}…`, pct: 50 });
@@ -992,9 +1016,10 @@ async function installOpenCode() {
       }
       patchElfInPlace(tmpBun, { patchShell: true });
       fs.chmodSync(tmpBun, 0o755);
-      fs.renameSync(tmpBun, bunDst);
+      fs.renameSync(tmpBun, bunBinDst);
       saveProviderVersion("bun", bunVer);
     }
+    writeWrapper("bun", `${buildEnvPreamble()}\nexec "${bunBinDst}" "$@"\n`);
 
     emit({ type: "progress", id, step: `Downloading OpenCode ${ocVer}…`, pct: 55 });
     await downloadToFile(`${TERMUX_BASE}/${ocRec.Filename}`, ocDeb, { id, label: `OpenCode ${ocVer}` });
@@ -1046,9 +1071,10 @@ async function installOpenCode() {
     writeWrapper(
       "opencode",
       [
+        buildEnvPreamble(),
         `export OPENCODE_DISABLE_AUTOUPDATE=1`,
         `[ -z "$OPENCODE_PTY_SOCKET_DIR" ] && [ -n "$TMPDIR" ] && export OPENCODE_PTY_SOCKET_DIR="$TMPDIR"`,
-        `exec "${bunDst}" --smol --no-install --no-env-file --no-warnings "--config=${path.join(target, "bunfig.toml")}" "--user-agent=opencode/latest/${ocVer}/cli" "${path.join(target, "index.js")}" "$@"`,
+        `exec "${bunBinDst}" --smol --no-install --no-env-file --no-warnings "--config=${path.join(target, "bunfig.toml")}" "--user-agent=opencode/latest/${ocVer}/cli" "${path.join(target, "index.js")}" "$@"`,
         "",
       ].join("\n"),
     );

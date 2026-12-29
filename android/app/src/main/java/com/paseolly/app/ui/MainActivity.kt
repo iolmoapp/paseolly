@@ -350,17 +350,14 @@ class MainActivity : AppCompatActivity() {
             layoutParams = marginLp(top = 8)
         }
         btnPairingLink = makeSecondaryButton("Pairing Link") {
-            if (!latestState.settings.relayEnabled) {
-                toast("Turn on Enable Paseo Relay first")
-            } else {
-                toast("Generating Paseo Relay link…")
-                PaseoDaemonService.instance?.fetchPairingLink { url, err ->
-                    if (url.isNotBlank()) {
-                        copyText("Paseo Pairing Link", url)
-                        toast("Copied Paseo pairing link")
-                    } else {
-                        toast(err ?: "Daemon still starting — retry in a moment")
-                    }
+            val enabling = !latestState.settings.relayEnabled
+            toast(if (enabling) "Enabling Relay & generating pairing link…" else "Generating Paseo Relay link…")
+            PaseoDaemonService.instance?.fetchPairingLink { url, err ->
+                if (url.isNotBlank()) {
+                    copyText("Paseo Pairing Link", url)
+                    toast("Copied Paseo pairing link")
+                } else {
+                    toast(err ?: "Could not generate pairing link — check Logs")
                 }
             }
         }
@@ -532,7 +529,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             swRelay.isChecked = st.settings.relayEnabled
-            btnPairingLink.alpha = if (st.settings.relayEnabled) 1f else 0.45f
+            btnPairingLink.alpha = 1f
             swStartOnBoot.isChecked = st.settings.startOnBoot
 
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager

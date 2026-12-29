@@ -106,7 +106,20 @@ function fetchFile(url, dest, { force = false } = {}) {
   run("curl", ["-fsSL", url, "-o", dest]);
 }
 
-function patchElfInPlace(filePath, { patchShell = false } = {}) {
+// Exact NUL-terminated Termux path rewrites (shorter or equal length) so libraries never
+// hit EACCES probing /data/data/com.termux/... on Android devices where Termux exists or SELinux blocks it.
+const TERMUX_PATH_REWRITES = [
+  ["/data/data/com.termux/files/usr/etc/tls/ct_log_list.cnf", "/system/etc/paseolly_no_tls/ct_log_list.cnf"],
+  ["/data/data/com.termux/files/usr/etc/tls/cert.pem", "/system/etc/paseolly_no_tls/cert.pem"],
+  ["/data/data/com.termux/files/usr/etc/tls/private", "/system/etc/paseolly_no_tls/private"],
+  ["/data/data/com.termux/files/usr/etc/tls/certs", "/system/etc/security/cacerts"],
+  ["/data/data/com.termux/files/usr/etc/tls", "/system/etc/paseolly_no_tls"],
+  ["/data/data/com.termux/files/usr/lib/ossl-modules", "/system/etc/paseolly_no_ossl"],
+  ["/data/data/com.termux/files/usr/etc/resolv.conf", "/system/etc/resolv.conf"],
+  ["/data/data/com.termux/files/usr/etc/hosts", "/system/etc/hosts"],
+];
+
+function patchElfInPlace(filePath, { patchShell = false, patchTermuxEtc = true } = {}) {
   const buf = Buffer.from(fs.readFileSync(filePath));
   if (buf.length < 64 || buf[0] !== 0x7f || buf[1] !== 0x45 || buf[2] !== 0x4c || buf[3] !== 0x46 || buf[4] !== 2) {
     throw new Error(`Not a 64-bit ELF: ${filePath}`);
@@ -173,6 +186,24 @@ function patchElfInPlace(filePath, { patchShell = false } = {}) {
       repl.copy(buf, idx);
       buf.fill(0, idx + repl.length, idx + needle.length);
       offset = idx + needle.length;
+    }
+  }
+
+  if (patchTermuxEtc) {
+    for (const [origStr, replStr] of TERMUX_PATH_REWRITES) {
+      const needle = Buffer.from(`${origStr}\0`, "utf8");
+      const repl = Buffer.from(`${replStr}\0`, "utf8");
+      if (repl.length > needle.length) {
+        throw new Error(`TERMUX_PATH_REWRITES replacement longer than original: ${replStr} > ${origStr}`);
+      }
+      let offset = 0;
+      while (true) {
+        const idx = buf.indexOf(needle, offset);
+        if (idx === -1) break;
+        repl.copy(buf, idx);
+        buf.fill(0, idx + repl.length, idx + needle.length);
+        offset = idx + needle.length;
+      }
     }
   }
 
@@ -491,6 +522,15 @@ for deb in sys.argv[2:]:
         throw new Error(`Unpatched Termux RUNPATH in ${file}: ${rp}`);
       }
     }
+    if (file === "libcrypto_4.so" || file === "libcurl.so" || file === "libcares.so") {
+      const raw = fs.readFileSync(path.join(JNI_DIR, file));
+      if (raw.includes(Buffer.from("/data/data/com.termux/files/usr/etc/tls\0"))) {
+        throw new Error(`Unpatched Termux OPENSSLDIR in ${file}`);
+      }
+      if (raw.includes(Buffer.from("/data/data/com.termux/files/usr/etc/hosts\0"))) {
+        throw new Error(`Unpatched Termux hosts path in ${file}`);
+      }
+    }
   }
   console.log(`ELF audit PASSED for all ${jniFiles.size} core arm64-v8a libraries!`);
 
@@ -550,8 +590,14 @@ for dirpath, dirnames, filenames in os.walk(root):
   fs.rmSync(path.join(stageDir, "npm/docs"), { recursive: true, force: true });
   fs.rmSync(path.join(stageDir, "npm/man"), { recursive: true, force: true });
 
-  // Copy CA cert bundle + empty git-templates
+  // Copy CA cert bundle + OpenSSL config + empty git-templates
   fs.copyFileSync(path.join(usr, "etc/tls/cert.pem"), path.join(stageDir, "cert.pem"));
+  const opensslCnfSrc = path.join(usr, "etc/tls/openssl.cnf");
+  if (fs.existsSync(opensslCnfSrc)) {
+    fs.copyFileSync(opensslCnfSrc, path.join(stageDir, "openssl.cnf"));
+  } else {
+    fs.writeFileSync(path.join(stageDir, "openssl.cnf"), "openssl_conf = openssl_init\n[openssl_init]\n", "utf8");
+  }
   fs.mkdirSync(path.join(stageDir, "git-templates"), { recursive: true });
 
   // Core runtime versions tracked for CI APK rebuilds (all 6 AI harnesses install & update on-phone!)

@@ -369,7 +369,10 @@ class HybridUpdater(
         val code = proc.waitFor()
         runCatching { errThread.join(1000L) }
         if (code != 0 && stderrBuf.isNotEmpty()) {
-            throw IllegalStateException("manage-providers exited $code: ${stderrBuf.toString().trim().take(180)}")
+            val cleaned = stderrBuf.toString().trim()
+                .replace(Regex("/data/app/[^\\s:]+/lib/arm64/"), "")
+                .replace(Regex("\\s+"), " ")
+            throw IllegalStateException("manage-providers exited $code: ${cleaned.take(180)}")
         }
     }
 

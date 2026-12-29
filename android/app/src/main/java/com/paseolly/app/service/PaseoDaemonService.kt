@@ -65,9 +65,13 @@ class PaseoDaemonService : Service() {
 
     private val notificationWatchdogRunnable = object : Runnable {
         override fun run() {
-            if (!currentState().settings.daemonEnabled) return
+            val s = currentState().settings
+            if (!s.daemonEnabled) return
             if (!isPersistentNotificationShowing()) {
                 startForegroundCompat(forceNotify = true)
+            }
+            if (!daemon.isWantRunning()) {
+                daemon.start(s.relayEnabled, s.hostName)
             }
             mainHandler.postDelayed(this, NOTIFICATION_WATCHDOG_MS)
         }
@@ -278,7 +282,16 @@ class PaseoDaemonService : Service() {
     }
 
     fun fetchPairingLink(onResult: (String, String?) -> Unit) {
+        val cur = currentState().settings
+        val needEnableRelay = !cur.relayEnabled
+        if (needEnableRelay) {
+            store.setRelayEnabled(true)
+            updateState { copy(settings = settings.copy(relayEnabled = true)) }
+        }
         daemon.fetchPairingLink { url, err ->
+            if (needEnableRelay && cur.daemonEnabled && url.isNotBlank()) {
+                daemon.restart(relayEnabled = true, hostName = cur.hostName)
+            }
             mainHandler.post { onResult(url, err) }
         }
     }
@@ -367,75 +380,85 @@ class PaseoDaemonService : Service() {
             )
         }
         scope.launch {
-            val res = runCatching {
-                val outcome = updater.installOrUpdateProviders(ids) { activeId, step, pct ->
-                    val rows = updater.loadInstalledProviders(activeId = activeId, activeStep = step)
+            val wl = runCatching {
+                powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Paseolly:ProviderInstall").apply {
+                    setReferenceCounted(false)
+                    acquire(15 * 60_000L)
+                }
+            }.getOrNull()
+            val res = try {
+                runCatching {
+                    val outcome = updater.installOrUpdateProviders(ids) { activeId, step, pct ->
+                        val rows = updater.loadInstalledProviders(activeId = activeId, activeStep = step)
+                        updateState {
+                            copy(
+                                updateState = updateState.copy(
+                                    updating = true,
+                                    progressPercent = pct,
+                                    summary = step,
+                                    providers = rows,
+                                ),
+                            )
+                        }
+                    }
+                    if (outcome.installedCount > 0 && currentState().settings.daemonEnabled) {
+                        daemon.restart()
+                    }
+                    val remainingMissing = updater.missingProviderIds()
+                    val refreshed = updater.loadInstalledProviders()
+                    val msg = when {
+                        outcome.failedSummary.isNotEmpty() && outcome.installedSummary.isNotEmpty() ->
+                            "Installed ${outcome.installedCount}; failed: ${outcome.failedSummary.joinToString(", ")}"
+                        outcome.failedSummary.isNotEmpty() ->
+                            "Failed: ${outcome.failedSummary.joinToString(", ")}"
+                        outcome.installedSummary.isNotEmpty() ->
+                            "Ready on-phone: ${outcome.installedSummary.joinToString(", ")}"
+                        else -> "All 6 AI providers are up to date"
+                    }
+                    val nextKind = if (remainingMissing.isNotEmpty()) {
+                        UpdateActionKind.INSTALL_MISSING_PROVIDERS
+                    } else {
+                        UpdateActionKind.UP_TO_DATE
+                    }
                     updateState {
                         copy(
                             updateState = updateState.copy(
-                                updating = true,
-                                progressPercent = pct,
-                                summary = step,
-                                providers = rows,
+                                actionKind = nextKind,
+                                updating = false,
+                                progressPercent = -1,
+                                missingProviderIds = remainingMissing,
+                                onPhoneOutdatedIds = emptyList(),
+                                providers = refreshed,
+                                summary = msg,
+                                error = if (outcome.failedSummary.isNotEmpty()) msg else "",
                             ),
                         )
                     }
+                    (outcome.failedSummary.isEmpty()) to msg
+                }.getOrElse { err ->
+                    val msg = err.message ?: "Provider install failed"
+                    val remainingMissing = updater.missingProviderIds()
+                    updateState {
+                        copy(
+                            updateState = updateState.copy(
+                                actionKind = if (remainingMissing.isNotEmpty()) {
+                                    UpdateActionKind.INSTALL_MISSING_PROVIDERS
+                                } else {
+                                    updateState.actionKind
+                                },
+                                updating = false,
+                                progressPercent = -1,
+                                missingProviderIds = remainingMissing,
+                                providers = updater.loadInstalledProviders(),
+                                error = msg,
+                                summary = "Provider setup failed: ${msg.take(90)}",
+                            ),
+                        )
+                    }
+                    false to msg
                 }
-                if (outcome.installedCount > 0 && currentState().settings.daemonEnabled) {
-                    daemon.restart()
-                }
-                val remainingMissing = updater.missingProviderIds()
-                val refreshed = updater.loadInstalledProviders()
-                val msg = when {
-                    outcome.failedSummary.isNotEmpty() && outcome.installedSummary.isNotEmpty() ->
-                        "Installed ${outcome.installedCount}; failed: ${outcome.failedSummary.joinToString(", ")}"
-                    outcome.failedSummary.isNotEmpty() ->
-                        "Failed: ${outcome.failedSummary.joinToString(", ")}"
-                    outcome.installedSummary.isNotEmpty() ->
-                        "Ready on-phone: ${outcome.installedSummary.joinToString(", ")}"
-                    else -> "All 6 AI providers are up to date"
-                }
-                val nextKind = if (remainingMissing.isNotEmpty()) {
-                    UpdateActionKind.INSTALL_MISSING_PROVIDERS
-                } else {
-                    UpdateActionKind.UP_TO_DATE
-                }
-                updateState {
-                    copy(
-                        updateState = updateState.copy(
-                            actionKind = nextKind,
-                            updating = false,
-                            progressPercent = -1,
-                            missingProviderIds = remainingMissing,
-                            onPhoneOutdatedIds = emptyList(),
-                            providers = refreshed,
-                            summary = msg,
-                            error = if (outcome.failedSummary.isNotEmpty()) msg else "",
-                        ),
-                    )
-                }
-                (outcome.failedSummary.isEmpty()) to msg
-            }.getOrElse { err ->
-                val msg = err.message ?: "Provider install failed"
-                val remainingMissing = updater.missingProviderIds()
-                updateState {
-                    copy(
-                        updateState = updateState.copy(
-                            actionKind = if (remainingMissing.isNotEmpty()) {
-                                UpdateActionKind.INSTALL_MISSING_PROVIDERS
-                            } else {
-                                updateState.actionKind
-                            },
-                            updating = false,
-                            progressPercent = -1,
-                            missingProviderIds = remainingMissing,
-                            providers = updater.loadInstalledProviders(),
-                            error = msg,
-                            summary = "Provider setup failed: ${msg.take(90)}",
-                        ),
-                    )
-                }
-                false to msg
+            } finally {
+                runCatching { if (wl?.isHeld == true) wl.release() }
             }
             providerOpRunning = false
             mainHandler.post { onDone(res.first, res.second) }

@@ -130,6 +130,7 @@ class PaseollyCoreTest {
             assertFalse(File(tmpOut, "plugins/ringly").exists())
             assertTrue(File(tmpOut, "bundled-versions.json").exists())
             assertTrue(File(tmpOut, "cert.pem").exists())
+            assertTrue(File(tmpOut, "openssl.cnf").exists())
             val hostNameJs = File(tmpOut, "node_modules/@getpaseo/server/dist/server/server/host-name.js").readText()
             assertTrue(hostNameJs.contains("host-name.txt"))
             assertTrue(hostNameJs.contains("\"Local\""))

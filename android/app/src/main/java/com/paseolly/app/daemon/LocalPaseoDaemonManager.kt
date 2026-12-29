@@ -176,42 +176,106 @@ class LocalPaseoDaemonManager(
     fun fetchPairingLink(onResult: (String, String?) -> Unit) {
         scope.launch {
             val res = runCatching {
+                ensureRuntimeReadySync()
                 val nodeBin = File(nativeLibDir, "libnode_bin.so")
                 val cliEntry = File(daemonDir, "node_modules/@getpaseo/cli/bin/paseo")
                 if (!nodeBin.exists() || !cliEntry.exists()) {
                     throw IllegalStateException("Paseo runtime not ready yet")
                 }
-                val pb = ProcessBuilder(
-                    nodeBin.absolutePath,
-                    cliEntry.absolutePath,
-                    "daemon",
-                    "pair",
-                    "--relay",
-                    "--json",
-                    "--home",
-                    paseoHomeDir.absolutePath,
-                )
-                applyDaemonEnvironment(pb.environment())
-                val p = pb.start()
-                val out = p.inputStream.bufferedReader().readText().trim()
-                val errOut = p.errorStream.bufferedReader().readText().trim()
-                p.waitFor()
-                val jsonStart = out.indexOf('{')
-                val jsonStr = if (jsonStart >= 0) out.substring(jsonStart) else out
-                val obj = JSONObject(jsonStr)
-                val url = obj.optString("url", "").ifBlank { obj.optString("connectionUri", "") }
-                if (url.isBlank()) {
-                    throw IllegalStateException(obj.optString("message", (out.ifBlank { errOut }).take(180)))
+
+                // Ensure relay is enabled in config.json before generating the offer
+                if (!relayEnabledFlag) {
+                    relayEnabledFlag = true
+                    store.setRelayEnabled(true)
                 }
-                url
+                val pw = store.getPassword()
+                val hash = ensureBcryptHash(pw)
+                writeOrUpdateConfigJson(hash, relayEnabled = true)
+
+                // Attempt 1: Official CLI `paseo daemon pair --relay --json --home <paseoHome>`
+                val cliUrl = runCatching {
+                    val pb = ProcessBuilder(
+                        nodeBin.absolutePath,
+                        cliEntry.absolutePath,
+                        "daemon",
+                        "pair",
+                        "--relay",
+                        "--json",
+                        "--home",
+                        paseoHomeDir.absolutePath,
+                    )
+                    applyDaemonEnvironment(pb.environment())
+                    val p = pb.start()
+                    val out = p.inputStream.bufferedReader().readText().trim()
+                    val errOut = p.errorStream.bufferedReader().readText().trim()
+                    p.waitFor()
+                    val url = extractPairingUrlFromOutput(out)
+                    if (url.isBlank()) {
+                        appendLog("CLI pair fallback (out=${out.take(100)} err=${errOut.take(120)})")
+                    }
+                    url
+                }.getOrDefault("")
+
+                if (cliUrl.isNotBlank()) return@runCatching cliUrl
+
+                // Attempt 2: Direct offline offer generation from @getpaseo/server/pairing (immune to 1.5s WS race/auth)
+                val directScript = """
+                    import { generateLocalPairingOffer } from "@getpaseo/server/pairing";
+                    import { readPersistedConfig, resolveConfigFromPersisted } from "@getpaseo/server/configuration";
+                    const home = process.env.PASEO_HOME;
+                    const cfg = resolveConfigFromPersisted(home, readPersistedConfig(home, { defaultsIfMissing: true }), { env: {} });
+                    const offer = await generateLocalPairingOffer({
+                      paseoHome: home,
+                      relayEnabled: true,
+                      relayEndpoint: cfg.relayEndpoint,
+                      relayPublicEndpoint: cfg.relayPublicEndpoint,
+                      relayUseTls: cfg.relayUseTls,
+                      relayPublicUseTls: cfg.relayPublicUseTls,
+                      relayRequireProtectedSecurity: cfg.relayRequireProtectedSecurity,
+                      appBaseUrl: cfg.appBaseUrl,
+                      includeQr: false,
+                    });
+                    process.stdout.write(JSON.stringify({ url: offer.url || "" }));
+                """.trimIndent()
+                val pb2 = ProcessBuilder(nodeBin.absolutePath, "--input-type=module", "-e", directScript)
+                pb2.directory(daemonDir)
+                applyDaemonEnvironment(pb2.environment())
+                val p2 = pb2.start()
+                val out2 = p2.inputStream.bufferedReader().readText().trim()
+                val err2 = p2.errorStream.bufferedReader().readText().trim()
+                val code2 = p2.waitFor()
+                val url2 = extractPairingUrlFromOutput(out2)
+                if (url2.isBlank()) {
+                    throw IllegalStateException(
+                        "Pairing link failed (code=$code2): ${(err2.ifBlank { out2 }).take(180)}",
+                    )
+                }
+                url2
             }
             res.onSuccess { url ->
-                emitStatus(currentStatus.state, currentStatus.detail, pairingUrl = url)
+                emitStatus(currentStatus.state, currentStatus.detail, relayEnabled = true, pairingUrl = url)
                 onResult(url, null)
             }.onFailure { err ->
+                appendLog("Pairing link error: ${err.message}")
                 onResult("", err.message ?: "Failed generating pairing link")
             }
         }
+    }
+
+    private fun extractPairingUrlFromOutput(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        val jsonStart = trimmed.indexOf('{')
+        if (jsonStart >= 0) {
+            val candidate = trimmed.substring(jsonStart)
+            val parsed = runCatching { JSONObject(candidate) }.getOrNull()
+            if (parsed != null) {
+                val u = parsed.optString("url", "").trim()
+                    .ifBlank { parsed.optString("connectionUri", "").trim() }
+                if (u.isNotBlank()) return u
+            }
+        }
+        return Regex("https://[^\\s\"']+#offer=[A-Za-z0-9_\\-+=/.]+").find(trimmed)?.value.orEmpty()
     }
 
     fun release() {
@@ -287,7 +351,7 @@ class LocalPaseoDaemonManager(
 
                 val startedAt = System.currentTimeMillis()
                 var listening = false
-                while (wantRunning && proc.isAlive && System.currentTimeMillis() - startedAt < 60_000L) {
+                while (wantRunning && proc.isAlive) {
                     if (isPortOpen("127.0.0.1", LISTEN_PORT)) {
                         listening = true
                         break
@@ -313,7 +377,9 @@ class LocalPaseoDaemonManager(
                 val exitCode = proc.waitFor()
                 readerJob.cancel()
                 process = null
-                appendLog("Paseo daemon exited (code=$exitCode)")
+                val uptimeMs = System.currentTimeMillis() - startedAt
+                if (uptimeMs >= 15_000L) backoffMs = 2_000L
+                appendLog("Paseo daemon exited (code=$exitCode, uptime=${uptimeMs / 1000}s)")
 
                 if (!wantRunning) {
                     emitStatus(LocalDaemonState.STOPPED, "Stopped", pid = -1L)
@@ -347,6 +413,7 @@ class LocalPaseoDaemonManager(
         ensureSymlinks()
     }
 
+    @Synchronized
     private fun ensureRuntimeExtracted() {
         val desiredVersion = runCatching {
             context.assets.open("paseo-daemon/runtime-version.txt").bufferedReader().use { it.readText().trim() }
@@ -372,6 +439,7 @@ class LocalPaseoDaemonManager(
         appendLog("Extracted Paseo core runtime ($desiredVersion)")
     }
 
+    @Synchronized
     private fun ensureSymlinks() {
         binDir.mkdirs()
         localBinDir.mkdirs()
@@ -482,6 +550,7 @@ class LocalPaseoDaemonManager(
 
     fun applyDaemonEnvironment(env: MutableMap<String, String>) {
         val certPath = File(daemonDir, "cert.pem").absolutePath
+        val opensslConf = File(daemonDir, "openssl.cnf")
         env["LD_LIBRARY_PATH"] = nativeLibDir.absolutePath
         env["PASEOLLY_LIB_DIR"] = nativeLibDir.absolutePath
         env["PASEOLLY_DAEMON_DIR"] = daemonDir.absolutePath
@@ -494,9 +563,16 @@ class LocalPaseoDaemonManager(
         env["XDG_DATA_HOME"] = File(userHomeDir, ".local/share").absolutePath
         env["XDG_CACHE_HOME"] = File(tmpDir, "xdg-cache").absolutePath
         env["NPM_CONFIG_CACHE"] = File(tmpDir, "npm-cache").absolutePath
+        env["npm_config_cafile"] = certPath
         env["TMPDIR"] = tmpDir.absolutePath
         env["TMP"] = tmpDir.absolutePath
+        env["SQLITE_TMPDIR"] = tmpDir.absolutePath
+        // Prevent OpenSSL from probing /data/data/com.termux/files/usr/etc/tls/openssl.cnf (EACCES -> exit 13 on Android!).
+        env["OPENSSL_CONF"] = if (opensslConf.exists()) opensslConf.absolutePath else "/dev/null"
+        env["OPENSSL_MODULES"] = nativeLibDir.absolutePath
         env["SSL_CERT_FILE"] = certPath
+        env["SSL_CERT_DIR"] = "/system/etc/security/cacerts"
+        env["CURL_CA_BUNDLE"] = certPath
         env["NODE_EXTRA_CA_CERTS"] = certPath
         env["GIT_SSL_CAINFO"] = certPath
         env["GIT_EXEC_PATH"] = gitCoreDir.absolutePath
