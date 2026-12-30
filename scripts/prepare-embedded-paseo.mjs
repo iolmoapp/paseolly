@@ -191,6 +191,35 @@ function patchElfInPlace(filePath, { patchShell = false, patchTermuxEtc = true }
       buf.fill(0, idx + repl.length, idx + needle.length);
       offset = idx + needle.length;
     }
+    const bashNeedle = Buffer.from("/data/data/com.termux/files/usr/bin/bash\0", "utf8");
+    offset = 0;
+    while (true) {
+      const idx = buf.indexOf(bashNeedle, offset);
+      if (idx === -1) break;
+      repl.copy(buf, idx);
+      buf.fill(0, idx + repl.length, idx + bashNeedle.length);
+      offset = idx + bashNeedle.length;
+    }
+    // Patch non-NUL-terminated JS builtin string literals in Node's embedded child_process.js / os.js
+    // preserving exact byte length via trailing JS whitespace after the semicolon.
+    const jsRewrites = [
+      ["file = '/data/data/com.termux/files/usr/bin/sh';", "file = '/system/bin/sh';                        "],
+      ["|| '/data/data/com.termux/files/usr/tmp';", "|| '/data/local/tmp';                    "],
+    ];
+    for (const [origJs, replJs] of jsRewrites) {
+      const nBuf = Buffer.from(origJs, "utf8");
+      const rBuf = Buffer.from(replJs, "utf8");
+      if (nBuf.length !== rBuf.length) {
+        throw new Error(`JS literal rewrite length mismatch: ${origJs} (${nBuf.length}) != ${replJs} (${rBuf.length})`);
+      }
+      let pos = 0;
+      while (true) {
+        const idx = buf.indexOf(nBuf, pos);
+        if (idx === -1) break;
+        rBuf.copy(buf, idx);
+        pos = idx + nBuf.length;
+      }
+    }
   }
 
   if (patchTermuxEtc) {
@@ -289,6 +318,104 @@ int main(int argc, char **argv) {
   run(clang, ["-O2", "-fPIE", "-pie", "-Wl,-z,max-page-size=16384", "-s", srcPath, "-o", outPath]);
 }
 
+function compileAndroidNodePty(clangxx, stageDir) {
+  const nodePtyDir = path.join(stageDir, "node_modules/node-pty");
+  const ptySrc = path.join(nodePtyDir, "src/unix/pty.cc");
+  if (!fs.existsSync(ptySrc)) {
+    throw new Error(`node-pty native source not found at ${ptySrc}`);
+  }
+  const napiHeadersCache = path.join(CACHE_DIR, "node-api-headers");
+  const napiIncludeDir = path.join(napiHeadersCache, "package/include");
+  if (!fs.existsSync(path.join(napiIncludeDir, "node_api.h"))) {
+    fs.mkdirSync(napiHeadersCache, { recursive: true });
+    run("npm", ["pack", "node-api-headers", "--silent"], { cwd: napiHeadersCache });
+    const tgz = fs.readdirSync(napiHeadersCache).find((f) => f.startsWith("node-api-headers-") && f.endsWith(".tgz"));
+    run("tar", ["-xzf", tgz], { cwd: napiHeadersCache });
+  }
+  let napiCppDir = path.join(stageDir, "node_modules/node-addon-api");
+  if (!fs.existsSync(path.join(napiCppDir, "napi.h"))) {
+    const napiCppCache = path.join(CACHE_DIR, "node-addon-api");
+    napiCppDir = path.join(napiCppCache, "package");
+    if (!fs.existsSync(path.join(napiCppDir, "napi.h"))) {
+      fs.mkdirSync(napiCppCache, { recursive: true });
+      run("npm", ["pack", "node-addon-api@7", "--silent"], { cwd: napiCppCache });
+      const tgz = fs.readdirSync(napiCppCache).find((f) => f.startsWith("node-addon-api-") && f.endsWith(".tgz"));
+      run("tar", ["-xzf", tgz], { cwd: napiCppCache });
+    }
+  }
+  const prebuildDir = path.join(nodePtyDir, "prebuilds/android-arm64");
+  fs.rmSync(path.join(nodePtyDir, "prebuilds"), { recursive: true, force: true });
+  fs.mkdirSync(prebuildDir, { recursive: true });
+  const outNode = path.join(prebuildDir, "pty.node");
+  run(clangxx, [
+    "-std=c++17",
+    "-O2",
+    "-fPIC",
+    "-shared",
+    "-DNAPI_VERSION=8",
+    "-DNODE_ADDON_API_CPP_EXCEPTIONS",
+    "-DNODE_GYP_MODULE_NAME=pty",
+    `-I${napiIncludeDir}`,
+    `-I${napiCppDir}`,
+    "-static-libstdc++",
+    "-Wl,-z,max-page-size=16384",
+    "-Wl,--unresolved-symbols=ignore-all",
+    "-s",
+    ptySrc,
+    "-o",
+    outNode,
+  ]);
+  // Verify pty.node links only Android system libs (no libstdc++_shared/Termux deps).
+  const { needed } = readElfDynamic(outNode);
+  for (const dep of needed) {
+    if (!ANDROID_SYS_LIBS.has(dep)) {
+      throw new Error(`Unexpected DT_NEEDED in android-arm64/pty.node: ${dep}`);
+    }
+  }
+  // Keep only package.json, lib/, and prebuilds/android-arm64/pty.node.
+  for (const drop of ["src", "third_party", "build", "deps", "scripts", "typings", "binding.gyp"]) {
+    fs.rmSync(path.join(nodePtyDir, drop), { recursive: true, force: true });
+  }
+  console.log(`Compiled Android ARM64 node-pty (${(fs.statSync(outNode).size / 1024).toFixed(0)} KB) -> ${outNode}`);
+}
+
+function patchPaseoTerminalSocketPaths(stageDir) {
+  // Android app data paths (/data/user/0/com.paseolly.app/files/paseo-home/terminal-worker/sock/)
+  // are 68 bytes, so the upstream 67-byte socket filename overflows Linux's 108-byte sun_path limit.
+  const targets = [
+    path.join(stageDir, "node_modules/@getpaseo/server/dist/server/terminal/terminal-worker-socket-path.js"),
+    path.join(stageDir, "node_modules/@getpaseo/server/dist/server/terminal-worker/terminal-worker.mjs"),
+  ];
+  let patchedCount = 0;
+  for (const filePath of targets) {
+    if (!fs.existsSync(filePath)) continue;
+    let src = fs.readFileSync(filePath, "utf8");
+    let changed = false;
+    const budgetRe = /(SOCKET_PATH_BYTE_BUDGET\s*=\s*\{\s*darwin:\s*103,\s*linux:\s*107)(\s*,?\s*\})/;
+    if (budgetRe.test(src) && !src.includes("android: 107")) {
+      src = src.replace(budgetRe, "$1,\n    android: 107$2");
+      changed = true;
+    }
+    const idRe = /function socketFileId\((input\d*)\)\s*\{\s*return terminalWorkerSocketId\(\1\.paseoHome,\s*\1\.workerPid\)\s*\+\s*"-"\s*\+\s*\1\.recordId;\s*\}/;
+    if (idRe.test(src)) {
+      src = src.replace(
+        idRe,
+        `function socketFileId($1) {\n    if (($1.platform ?? process.platform) === "android") {\n        return createHash("sha256").update(\`\${$1.paseoHome}:\${$1.workerPid}:\${$1.recordId}\`).digest("hex").slice(0, 16);\n    }\n    return terminalWorkerSocketId($1.paseoHome, $1.workerPid) + "-" + $1.recordId;\n}`,
+      );
+      changed = true;
+    }
+    if (!changed) {
+      throw new Error(`Failed patching Android socketFileId in ${filePath}`);
+    }
+    fs.writeFileSync(filePath, src, "utf8");
+    patchedCount += 1;
+  }
+  if (patchedCount === 0) {
+    throw new Error("No @getpaseo/server terminal-worker-socket-path files found to patch");
+  }
+  console.log(`Patched Android Unix socket path budget/hash in ${patchedCount} Paseo terminal files`);
+}
+
 function patchPaseoHostNameJs(stageDir) {
   const hostNamePath = path.join(stageDir, "node_modules/@getpaseo/server/dist/server/server/host-name.js");
   if (!fs.existsSync(hostNamePath)) {
@@ -356,6 +483,7 @@ function stageAntigravitlyPlugin(stageDir) {
 function main() {
   fs.mkdirSync(CACHE_DIR, { recursive: true });
   const clang = findNdkBin("aarch64-linux-android26-clang");
+  const clangxx = findNdkBin("aarch64-linux-android26-clang++");
   console.log("Using NDK clang:", clang);
 
   const paseoMeta = curlJson("https://registry.npmjs.org/@getpaseo/server/latest");
@@ -535,6 +663,17 @@ for deb in sys.argv[2:]:
         throw new Error(`Unpatched Termux hosts path in ${file}`);
       }
     }
+    if (file === "libnode_bin.so") {
+      const raw = fs.readFileSync(path.join(JNI_DIR, file));
+      for (const forbidden of [
+        "/data/data/com.termux/files/usr/bin/sh",
+        "/data/data/com.termux/files/usr/bin/bash",
+      ]) {
+        if (raw.includes(Buffer.from(forbidden))) {
+          throw new Error(`Unpatched Termux shell path ${forbidden} in ${file}`);
+        }
+      }
+    }
     if (file === "libgit_bin.so" || file === "libgit_remote_https.so") {
       const raw = fs.readFileSync(path.join(JNI_DIR, file));
       for (const forbidden of [
@@ -555,9 +694,11 @@ for deb in sys.argv[2:]:
   // 4. Copy & prune Paseo runtime
   const dstNm = path.join(stageDir, "node_modules");
   run("cp", ["-a", path.join(nmCache, "node_modules"), dstNm]);
-  for (const drop of ["node-pty", "sherpa-onnx-node"]) {
+  for (const drop of ["sherpa-onnx-node"]) {
     fs.rmSync(path.join(dstNm, drop), { recursive: true, force: true });
   }
+  // Cross-compile native Android ARM64 node-pty (prebuilds/android-arm64/pty.node) for interactive Paseo terminals.
+  compileAndroidNodePty(clangxx, stageDir);
   const tsLibDir = path.join(dstNm, "typescript/lib");
   if (fs.existsSync(tsLibDir)) {
     for (const entry of fs.readdirSync(tsLibDir)) {
@@ -586,6 +727,7 @@ for dirpath, dirnames, filenames in os.walk(root):
   ]);
 
   patchPaseoHostNameJs(stageDir);
+  patchPaseoTerminalSocketPaths(stageDir);
 
   // Bundle tiny Antigravitly plugin (2.9 MB) + on-phone provider auto-installer script
   const antigravitlyVer = stageAntigravitlyPlugin(stageDir);

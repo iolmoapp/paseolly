@@ -122,6 +122,9 @@ class PaseollyCoreTest {
             }
             assertTrue(File(tmpOut, "node_modules/@getpaseo/cli/bin/paseo").exists())
             assertTrue(File(tmpOut, "node_modules/@getpaseo/server/package.json").exists())
+            assertTrue(File(tmpOut, "node_modules/node-pty/package.json").exists())
+            assertTrue(File(tmpOut, "node_modules/node-pty/lib/index.js").exists())
+            assertTrue(File(tmpOut, "node_modules/node-pty/prebuilds/android-arm64/pty.node").exists())
             assertTrue(File(tmpOut, "node_modules/bcryptjs/package.json").exists())
             assertTrue(File(tmpOut, "npm/bin/npm-cli.js").exists())
             assertTrue(File(tmpOut, "scripts/manage-providers.mjs").exists())
@@ -134,6 +137,11 @@ class PaseollyCoreTest {
             val hostNameJs = File(tmpOut, "node_modules/@getpaseo/server/dist/server/server/host-name.js").readText()
             assertTrue(hostNameJs.contains("host-name.txt"))
             assertTrue(hostNameJs.contains("\"Local\""))
+            val socketPathJs = File(tmpOut, "node_modules/@getpaseo/server/dist/server/terminal/terminal-worker-socket-path.js").readText()
+            assertTrue(socketPathJs.contains("android: 107"))
+            assertTrue(socketPathJs.contains("=== \"android\""))
+            val workerMjs = File(tmpOut, "node_modules/@getpaseo/server/dist/server/terminal-worker/terminal-worker.mjs").readText()
+            assertTrue(workerMjs.contains("android: 107"))
             val manageProvidersJs = File(tmpOut, "scripts/manage-providers.mjs").readText()
             assertTrue(manageProvidersJs.contains("@earendil-works/pi-coding-agent"))
             assertTrue(manageProvidersJs.contains("dist/bundle/cli.js"))
@@ -229,5 +237,36 @@ class PaseollyCoreTest {
                 assertFalse("Found unpatched ${needle.trimEnd('\u0000')} in $name", raw.contains(needle))
             }
         }
+        val nodeFile = File(jniDir, "libnode_bin.so")
+        assertTrue("Missing libnode_bin.so", nodeFile.exists())
+        val nodeRaw = nodeFile.readBytes().toString(Charsets.ISO_8859_1)
+        assertFalse("Unpatched Termux sh in libnode_bin.so", nodeRaw.contains("/data/data/com.termux/files/usr/bin/sh"))
+        assertFalse("Unpatched Termux bash in libnode_bin.so", nodeRaw.contains("/data/data/com.termux/files/usr/bin/bash"))
+    }
+
+    @Test
+    fun buildConfigJsonStripsMissingAbsoluteProviderCommands() {
+        val existing = """
+            {
+              "agents": {
+                "providers": {
+                  "codex": { "enabled": true, "command": ["/nonexistent/account-switcher/bin/codex-launcher"] },
+                  "claude": { "enabled": true, "command": ["/nonexistent/account-switcher/bin/claude-launcher"] },
+                  "opencode": { "enabled": true, "command": ["opencode"] }
+                }
+              }
+            }
+        """.trimIndent()
+        val out = org.json.JSONObject(
+            LocalPaseoDaemonManager.buildConfigJson(
+                existingJson = existing,
+                bcryptHash = "",
+                relayEnabled = true,
+            ),
+        )
+        val providers = out.getJSONObject("agents").getJSONObject("providers")
+        assertFalse(providers.getJSONObject("codex").has("command"))
+        assertFalse(providers.getJSONObject("claude").has("command"))
+        assertTrue(providers.getJSONObject("opencode").has("command"))
     }
 }

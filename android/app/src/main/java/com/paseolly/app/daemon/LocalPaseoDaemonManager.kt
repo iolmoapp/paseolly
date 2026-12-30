@@ -673,6 +673,13 @@ class LocalPaseoDaemonManager(
         links.add(File(gitCoreDir, "git-remote-https") to File(nativeLibDir, "libgit_remote_https.so"))
         links.add(File(gitCoreDir, "git-remote-http") to File(nativeLibDir, "libgit_remote_https.so"))
 
+        // Paseo terminals prepend node_modules/.bin to PATH and point PASEO_HOOK_CLI there;
+        // replace npm's `#!/usr/bin/env node` shim with our native Android ELF trampoline.
+        val nmBinDir = File(daemonDir, "node_modules/.bin")
+        if (nmBinDir.isDirectory) {
+            links.add(File(nmBinDir, "paseo") to File(nativeLibDir, "libpaseo_bin.so"))
+        }
+
         // Auto-installed on-phone provider binaries & wrappers (claude, codex, opencode, bun, pi, agy, gem)
         val providerBins = listOf("claude", "codex", "opencode", "bun", "pi", "agy", "gem")
         for (name in providerBins) {
@@ -823,6 +830,7 @@ class LocalPaseoDaemonManager(
         env["GIT_CONFIG_GLOBAL"] = File(userHomeDir, ".gitconfig").absolutePath
         env["ANTIGRAVITLY_GEM_BIN"] = File(overridesBinDir, "gem").absolutePath
         env["ANTIGRAVITLY_NODE_BIN"] = File(binDir, "node").absolutePath
+        env["PASEO_HOOK_CLI"] = File(binDir, "paseo").absolutePath
         env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
         env["OPENCODE_PTY_SOCKET_DIR"] = tmpDir.absolutePath
         env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
@@ -1023,6 +1031,27 @@ class LocalPaseoDaemonManager(
                 )
             }
             root.put("plugins", plugins)
+
+            // Strip stale absolute provider `command` overrides (e.g. synced macOS wrapper paths)
+            // that do not exist on this Android device so bundled providers on PATH remain usable.
+            val agents = root.optJSONObject("agents")
+            val providers = agents?.optJSONObject("providers")
+            if (providers != null) {
+                val keys = providers.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    val entry = providers.optJSONObject(key) ?: continue
+                    val cmd = entry.opt("command")
+                    val firstCmd = when (cmd) {
+                        is org.json.JSONArray -> cmd.optString(0, "").trim()
+                        is String -> cmd.trim()
+                        else -> ""
+                    }
+                    if (firstCmd.startsWith("/") && !File(firstCmd).exists()) {
+                        entry.remove("command")
+                    }
+                }
+            }
 
             return root.toString(2) + "\n"
         }

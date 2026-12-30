@@ -36,8 +36,8 @@ android {
         // keeping the APK ~5x smaller (~80 MB vs 400 MB) while clearing Android 15/16's min targetSdk 24 check.
         @Suppress("ExpiredTargetSdkVersion")
         targetSdk = 28
-        versionCode = 5
-        versionName = "1.1.3"
+        versionCode = 6
+        versionName = "1.1.4"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
