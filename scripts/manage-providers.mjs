@@ -32,6 +32,9 @@ const GITHUB_GEM_PKG_URL = "https://raw.githubusercontent.com/iolmoapp/gem/main/
 const GITHUB_GEM_TARBALL_URL = "https://codeload.github.com/iolmoapp/gem/tar.gz/refs/heads/main";
 const GITHUB_ANTIGRAVITLY_PKG_URL = "https://raw.githubusercontent.com/iolmoapp/antigravitly/main/package.json";
 const GITHUB_ANTIGRAVITLY_TARBALL_URL = "https://codeload.github.com/iolmoapp/antigravitly/tar.gz/refs/heads/main";
+const SHERPA_ONNX_VERSION = "1.13.8";
+const SHERPA_TERMUX_URL = `https://github.com/k2-fsa/sherpa-onnx/releases/download/v${SHERPA_ONNX_VERSION}/sherpa-onnx-v${SHERPA_ONNX_VERSION}-android-aarch64-termux-shared.tar.bz2`;
+const SHERPA_NODE_TGZ_URL = `https://registry.npmjs.org/sherpa-onnx-node/-/sherpa-onnx-node-${SHERPA_ONNX_VERSION}.tgz`;
 
 // Fastest-first install order so users see immediate progress on first launch.
 const ALL_PROVIDER_IDS = ["gem", "claude", "pi", "opencode", "codex", "agy"];
@@ -123,6 +126,13 @@ function isProviderInstalled(id) {
         fs.existsSync(path.join(OVERRIDES_DIR, "plugins/antigravitly/paseo-plugin.json")) ||
           (DAEMON_DIR && fs.existsSync(path.join(DAEMON_DIR, "plugins/antigravitly/paseo-plugin.json"))),
       );
+    case "local-voice":
+      return (
+        fs.existsSync(path.join(OVERRIDES_DIR, "node_modules/sherpa-onnx-node/package.json")) &&
+        fs.existsSync(path.join(OVERRIDES_DIR, "node_modules/sherpa-onnx-android-arm64/sherpa-onnx.node")) &&
+        fs.existsSync(path.join(OVERRIDES_DIR, "node_modules/sherpa-onnx-android-arm64/libsherpa-onnx-c-api.so")) &&
+        fs.existsSync(path.join(OVERRIDES_DIR, "node_modules/sherpa-onnx-android-arm64/libonnxruntime.so"))
+      );
     default:
       return false;
   }
@@ -149,6 +159,12 @@ function getStatusSnapshot() {
       ? installed.antigravitly || "updated"
       : bundledJs.antigravitly || "bundled",
     overridden: antigravitlyOverride,
+  };
+  const localVoiceOk = isProviderInstalled("local-voice");
+  providers["local-voice"] = {
+    installed: localVoiceOk,
+    version: localVoiceOk ? installed["local-voice"] || SHERPA_ONNX_VERSION : "",
+    optional: true,
   };
   return { providers, missing };
 }
@@ -1162,6 +1178,171 @@ async function installAntigravitly() {
   }
 }
 
+function runSubprocess(cmd, args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"], ...opts });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d) => {
+      if (stdout.length < 4000) stdout += d.toString("utf8");
+    });
+    child.stderr.on("data", (d) => {
+      if (stderr.length < 4000) stderr += d.toString("utf8");
+    });
+    child.on("error", reject);
+    child.on("close", (code) => resolve({ code, stdout, stderr }));
+  });
+}
+
+function syncLocalVoiceDaemonLinks(installed) {
+  if (!DAEMON_DIR) return;
+  const daemonNm = path.join(DAEMON_DIR, "node_modules");
+  if (!fs.existsSync(daemonNm)) return;
+  for (const pkg of ["sherpa-onnx-node", "sherpa-onnx-android-arm64"]) {
+    const linkPath = path.join(daemonNm, pkg);
+    const targetPath = path.join(OVERRIDES_DIR, "node_modules", pkg);
+    try {
+      fs.rmSync(linkPath, { recursive: true, force: true });
+    } catch {}
+    if (installed && fs.existsSync(targetPath)) {
+      try {
+        fs.symlinkSync(targetPath, linkPath);
+      } catch {}
+    }
+  }
+}
+
+async function installLocalVoice() {
+  const id = "local-voice";
+  const bundledAddon = path.join(DAEMON_DIR, "native/sherpa-onnx-android-arm64/sherpa-onnx.node");
+  if (!DAEMON_DIR || !fs.existsSync(bundledAddon)) {
+    throw new Error("Bundled Android sherpa-onnx.node bridge missing — update Paseolly APK first");
+  }
+
+  const bz2Path = path.join(TMP_DIR, `sherpa-termux-${process.pid}.tar.bz2`);
+  const nodeTgz = path.join(TMP_DIR, `sherpa-node-${process.pid}.tgz`);
+  const extractDir = path.join(TMP_DIR, `sherpa-extract-${process.pid}`);
+  const stageNative = path.join(TMP_DIR, `stage-sherpa-native-${process.pid}`);
+  const stageJs = path.join(TMP_DIR, `stage-sherpa-js-${process.pid}`);
+
+  for (const p of [extractDir, stageNative, stageJs]) {
+    fs.rmSync(p, { recursive: true, force: true });
+    fs.mkdirSync(p, { recursive: true });
+  }
+
+  try {
+    emit({ type: "progress", id, step: `Downloading Local Voice ${SHERPA_ONNX_VERSION} (~24 MB)…`, pct: 5 });
+    await downloadToFile(SHERPA_TERMUX_URL, bz2Path, { id, label: `Local Voice ${SHERPA_ONNX_VERSION}` });
+
+    emit({ type: "progress", id, step: "Unpacking ONNX & sherpa-onnx libraries…", pct: 55 });
+    const tarBin = fs.existsSync("/system/bin/tar") ? "/system/bin/tar" : "tar";
+    const tarRes = await runSubprocess(tarBin, ["-xjf", bz2Path, "-C", extractDir]);
+    if (tarRes.code !== 0) {
+      throw new Error(`tar -xjf failed (${tarRes.code}): ${(tarRes.stderr || tarRes.stdout).slice(0, 200)}`);
+    }
+
+    const topEntries = fs.readdirSync(extractDir);
+    const rootDir =
+      topEntries.length === 1 && fs.statSync(path.join(extractDir, topEntries[0])).isDirectory()
+        ? path.join(extractDir, topEntries[0])
+        : extractDir;
+    const extractedLibDir = path.join(rootDir, "lib");
+
+    const requiredLibs = ["libonnxruntime.so", "libsherpa-onnx-c-api.so"];
+    const optionalLibs = ["libsherpa-onnx-cxx-api.so"];
+    for (const libName of [...requiredLibs, ...optionalLibs]) {
+      const src = path.join(extractedLibDir, libName);
+      if (!fs.existsSync(src)) {
+        if (requiredLibs.includes(libName)) {
+          throw new Error(`sherpa-onnx archive missing lib/${libName}`);
+        }
+        continue;
+      }
+      const dst = path.join(stageNative, libName);
+      fs.copyFileSync(fs.realpathSync(src), dst);
+      patchElfInPlace(dst, { patchShell: false });
+      fs.chmodSync(dst, 0o755);
+    }
+
+    fs.copyFileSync(bundledAddon, path.join(stageNative, "sherpa-onnx.node"));
+    fs.chmodSync(path.join(stageNative, "sherpa-onnx.node"), 0o755);
+    fs.writeFileSync(
+      path.join(stageNative, "package.json"),
+      JSON.stringify(
+        {
+          name: "sherpa-onnx-android-arm64",
+          version: SHERPA_ONNX_VERSION,
+          main: "sherpa-onnx.node",
+        },
+        null,
+        2,
+      ) + "\n",
+      "utf8",
+    );
+
+    emit({ type: "progress", id, step: "Downloading sherpa-onnx-node JS wrapper…", pct: 64 });
+    await downloadToFile(SHERPA_NODE_TGZ_URL, nodeTgz, { id, label: "sherpa-onnx-node" });
+    await extractTarGzFile(nodeTgz, (entry) => {
+      const rel = entry.startsWith("package/") ? entry.slice("package/".length) : entry;
+      if (!rel || rel.includes("..") || rel.endsWith(".d.ts")) return null;
+      return path.join(stageJs, rel);
+    });
+    if (!fs.existsSync(path.join(stageJs, "package.json"))) {
+      throw new Error("sherpa-onnx-node archive missing package.json");
+    }
+
+    const nmDir = path.join(OVERRIDES_DIR, "node_modules");
+    const targetNative = path.join(nmDir, "sherpa-onnx-android-arm64");
+    const targetJs = path.join(nmDir, "sherpa-onnx-node");
+    replaceDirAtomic(stageNative, targetNative);
+    replaceDirAtomic(stageJs, targetJs);
+    syncLocalVoiceDaemonLinks(true);
+    // Clean up any stale non-Bionic ffmpeg override so core libffmpeg_bin.so is always used.
+    fs.rmSync(path.join(OVERRIDES_BIN_DIR, "ffmpeg"), { force: true });
+
+    emit({ type: "progress", id, step: "Verifying native sherpa-onnx runtime…", pct: 95 });
+    const verifyEnv = {
+      ...process.env,
+      NODE_PATH: nmDir,
+      LD_LIBRARY_PATH: LIB_DIR ? `${targetNative}:${LIB_DIR}` : targetNative,
+    };
+    const check = await runSubprocess(
+      getNodeBinary(),
+      [
+        "-e",
+        'const s=require("sherpa-onnx-node"); if(typeof s.OfflineTts!=="function"||typeof s.OfflineRecognizer!=="function"||typeof s.Vad!=="function"){process.exit(2);} console.log(s.version||"ok");',
+      ],
+      { env: verifyEnv },
+    );
+    if (check.code !== 0) {
+      throw new Error(`Native sherpa-onnx load check failed (${check.code}): ${(check.stderr || check.stdout).slice(0, 220)}`);
+    }
+
+    const verifiedVer = check.stdout.trim() || SHERPA_ONNX_VERSION;
+    saveProviderVersion(id, verifiedVer);
+    emit({ type: "done", id, version: verifiedVer });
+    return verifiedVer;
+  } finally {
+    fs.rmSync(bz2Path, { force: true });
+    fs.rmSync(nodeTgz, { force: true });
+    fs.rmSync(extractDir, { recursive: true, force: true });
+    fs.rmSync(stageNative, { recursive: true, force: true });
+    fs.rmSync(stageJs, { recursive: true, force: true });
+  }
+}
+
+function removeLocalVoice() {
+  const id = "local-voice";
+  syncLocalVoiceDaemonLinks(false);
+  fs.rmSync(path.join(OVERRIDES_DIR, "node_modules/sherpa-onnx-android-arm64"), { recursive: true, force: true });
+  fs.rmSync(path.join(OVERRIDES_DIR, "node_modules/sherpa-onnx-node"), { recursive: true, force: true });
+  fs.rmSync(path.join(OVERRIDES_BIN_DIR, "ffmpeg"), { force: true });
+  const cur = readInstalledVersions();
+  delete cur[id];
+  writeJsonAtomic(VERSIONS_FILE, cur);
+  emit({ type: "done", id, removed: true });
+}
+
 const INSTALLERS = {
   gem: installGem,
   claude: installClaude,
@@ -1170,6 +1351,7 @@ const INSTALLERS = {
   codex: installCodex,
   agy: installAgy,
   antigravitly: installAntigravitly,
+  "local-voice": installLocalVoice,
 };
 
 async function checkLatestVersions() {
@@ -1267,7 +1449,16 @@ async function main() {
     await runInstallList(targets);
     return;
   }
-  console.error("Usage: manage-providers.mjs <status|check|install-missing|update-all|install [ids...]>");
+  if (cmd === "remove") {
+    const target = rest[0] || "";
+    if (target === "local-voice") {
+      removeLocalVoice();
+      return;
+    }
+    console.error(`Unsupported remove target: ${target}`);
+    process.exit(2);
+  }
+  console.error("Usage: manage-providers.mjs <status|check|install-missing|update-all|install [ids...]|remove local-voice>");
   process.exit(2);
 }
 

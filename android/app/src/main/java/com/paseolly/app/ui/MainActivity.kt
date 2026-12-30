@@ -95,6 +95,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnNotifs: Button
     private lateinit var swStartOnBoot: PaseoToggleView
 
+    private lateinit var tvLocalVoicePill: TextView
+    private lateinit var tvLocalVoiceSub: TextView
+    private lateinit var btnLocalVoiceAction: TextView
+
     private lateinit var tvUpdaterSummary: TextView
     private lateinit var btnCheckUpdates: Button
     private lateinit var btnApplyUpdate: Button
@@ -167,8 +171,8 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(2), dp(2), dp(2), dp(14))
         }
         val logoIv = ImageView(this).apply {
-            setImageResource(R.drawable.ic_qs_paseolly)
-            setPadding(dp(6), dp(6), dp(6), dp(6))
+            setImageResource(R.drawable.ic_paseolly_logo)
+            setPadding(dp(5), dp(5), dp(5), dp(5))
             background = makeRoundedRect(COLOR_CARD, COLOR_BORDER, 10)
             layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(11) }
         }
@@ -702,6 +706,56 @@ class MainActivity : AppCompatActivity() {
         keepCard.addView(bootRow)
         col.addView(keepCard)
 
+        // ==================== Section: Local Voice (On-Demand) ====================
+        col.addView(makeSectionTitle("Local Voice", topDp = 18))
+        val voiceCard = makeGroupedCard()
+        val voiceRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(13), dp(14), dp(13))
+        }
+        val voiceCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(10)
+            }
+        }
+        val voiceHead = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        voiceHead.addView(
+            TextView(this).apply {
+                text = "Whisper Turbo & Kokoro"
+                textSize = 14.5f
+                setTextColor(COLOR_WHITE)
+            },
+        )
+        tvLocalVoicePill = TextView(this).apply {
+            text = "Optional"
+            textSize = 11f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { marginStart = dp(8) }
+        }
+        voiceHead.addView(tvLocalVoicePill)
+        voiceCol.addView(voiceHead)
+        tvLocalVoiceSub = TextView(this).apply {
+            text = "On-demand sherpa-onnx (~24 MB) · Keeps APK lean"
+            textSize = 12.5f
+            setTextColor(COLOR_MUTED)
+            setPadding(0, dp(2), 0, 0)
+        }
+        voiceCol.addView(tvLocalVoiceSub)
+        btnLocalVoiceAction = makeSmallPillButton("Install", primary = true) { onLocalVoiceButtonClicked() }
+        voiceRow.addView(voiceCol)
+        voiceRow.addView(btnLocalVoiceAction)
+        voiceCard.addView(voiceRow)
+        col.addView(voiceCard)
+
         // ==================== Section: Providers & Updates ====================
         col.addView(makeSectionTitle("Providers & Updates", topDp = 18))
         val updCard = makeGroupedCard()
@@ -830,6 +884,50 @@ class MainActivity : AppCompatActivity() {
             styleKeepAliveChip(btnAutostart, "Autostart", autostartOk)
             styleKeepAliveChip(btnNotifs, "Notifs", notifOk)
             swStartOnBoot.isChecked = st.settings.startOnBoot
+
+            // Local Voice (On-Demand sherpa-onnx)
+            val lv = st.localVoiceState
+            when {
+                lv.busy -> {
+                    tvLocalVoicePill.text = if (lv.progressPercent >= 0) "${lv.progressPercent}%" else "Working"
+                    tvLocalVoicePill.setTextColor(COLOR_GREEN)
+                    tvLocalVoicePill.background = makeRoundedRect(COLOR_GREEN_BG, COLOR_GREEN_BORDER, 99)
+                    tvLocalVoiceSub.text = lv.detail.ifBlank { "Installing sherpa-onnx runtime…" }
+                    tvLocalVoiceSub.setTextColor(COLOR_GREEN)
+                    btnLocalVoiceAction.text = "Installing…"
+                    btnLocalVoiceAction.isEnabled = false
+                }
+                lv.installed -> {
+                    tvLocalVoicePill.text = "v${lv.version.ifBlank { "1.13.8" }}"
+                    tvLocalVoicePill.setTextColor(COLOR_GREEN)
+                    tvLocalVoicePill.background = makeRoundedRect(COLOR_GREEN_BG, COLOR_GREEN_BORDER, 99)
+                    tvLocalVoiceSub.text = if (lv.error.isNotBlank()) {
+                        lv.error
+                    } else {
+                        "Ready · Download Whisper Turbo & Kokoro in Paseo → Settings → Voice"
+                    }
+                    tvLocalVoiceSub.setTextColor(if (lv.error.isNotBlank()) COLOR_RED else COLOR_MUTED)
+                    btnLocalVoiceAction.text = "Remove"
+                    btnLocalVoiceAction.isEnabled = true
+                    btnLocalVoiceAction.setTextColor(COLOR_WHITE)
+                    btnLocalVoiceAction.background = makeRippleSurface(COLOR_SURFACE, COLOR_BORDER_STRONG, 99, COLOR_RIPPLE)
+                }
+                else -> {
+                    tvLocalVoicePill.text = "Optional"
+                    tvLocalVoicePill.setTextColor(COLOR_MUTED)
+                    tvLocalVoicePill.background = makeRoundedRect(COLOR_SURFACE, COLOR_BORDER, 99)
+                    tvLocalVoiceSub.text = if (lv.error.isNotBlank()) {
+                        lv.error
+                    } else {
+                        "On-demand sherpa-onnx (~24 MB) · Local STT & TTS"
+                    }
+                    tvLocalVoiceSub.setTextColor(if (lv.error.isNotBlank()) COLOR_RED else COLOR_MUTED)
+                    btnLocalVoiceAction.text = "Install"
+                    btnLocalVoiceAction.isEnabled = true
+                    btnLocalVoiceAction.setTextColor(COLOR_BG)
+                    btnLocalVoiceAction.background = makeRippleSurface(COLOR_WHITE, COLOR_WHITE, 99, COLOR_RIPPLE)
+                }
+            }
 
             // Providers & Updates
             val u = st.updateState
@@ -1443,6 +1541,24 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ==================== Actions & Intents ====================
+
+    private fun onLocalVoiceButtonClicked() {
+        val lv = latestState.localVoiceState
+        if (lv.busy) return
+        if (lv.installed) {
+            showConfirmDialog(
+                title = "Remove Local Voice runtime?",
+                message = "Removes sherpa-onnx native libraries & ffmpeg (~43 MB) and restarts the daemon. Downloaded voice models in Paseo stay cached.",
+                confirmLabel = "Remove",
+                destructive = true,
+            ) {
+                PaseoDaemonService.instance?.removeLocalVoice { _, msg -> toast(msg) }
+            }
+        } else {
+            toast("Downloading Local Voice runtime (~43 MB)…")
+            PaseoDaemonService.instance?.installLocalVoice { _, msg -> toast(msg) }
+        }
+    }
 
     private fun onApplyUpdateClicked() {
         val u = latestState.updateState

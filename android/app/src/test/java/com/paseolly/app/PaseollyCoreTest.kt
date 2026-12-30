@@ -52,6 +52,16 @@ class PaseollyCoreTest {
             locked.getJSONObject("plugins").getJSONObject("antigravitly").getString("path")
                 .contains("paseo-daemon-overrides"),
         )
+
+        // Local Voice enabled unlocks features.dictation.enabled
+        val voiceStr = LocalPaseoDaemonManager.buildConfigJson(
+            existingJson = lockedStr,
+            bcryptHash = "",
+            relayEnabled = false,
+            localVoiceInstalled = true,
+        )
+        val voice = JSONObject(voiceStr)
+        assertTrue(voice.getJSONObject("features").getJSONObject("dictation").getBoolean("enabled"))
     }
 
     @Test
@@ -125,6 +135,9 @@ class PaseollyCoreTest {
             assertTrue(File(tmpOut, "node_modules/node-pty/package.json").exists())
             assertTrue(File(tmpOut, "node_modules/node-pty/lib/index.js").exists())
             assertTrue(File(tmpOut, "node_modules/node-pty/prebuilds/android-arm64/pty.node").exists())
+            assertTrue(File(tmpOut, "native/sherpa-onnx-android-arm64/sherpa-onnx.node").exists())
+            assertFalse(File(tmpOut, "native/sherpa-onnx-android-arm64/libonnxruntime.so").exists())
+            assertFalse(File(tmpOut, "node_modules/sherpa-onnx-node").exists())
             assertTrue(File(tmpOut, "node_modules/bcryptjs/package.json").exists())
             assertTrue(File(tmpOut, "npm/bin/npm-cli.js").exists())
             assertTrue(File(tmpOut, "scripts/manage-providers.mjs").exists())
@@ -142,9 +155,14 @@ class PaseollyCoreTest {
             assertTrue(socketPathJs.contains("=== \"android\""))
             val workerMjs = File(tmpOut, "node_modules/@getpaseo/server/dist/server/terminal-worker/terminal-worker.mjs").readText()
             assertTrue(workerMjs.contains("android: 107"))
+            val sherpaEnvJs = File(tmpOut, "node_modules/@getpaseo/server/dist/server/server/speech/providers/local/sherpa/sherpa-runtime-env.js").readText()
+            assertTrue(sherpaEnvJs.contains("platform === \"android\""))
+            val sherpaDlJs = File(tmpOut, "node_modules/@getpaseo/server/dist/server/server/speech/providers/local/sherpa/model-downloader.js").readText()
+            assertTrue(sherpaDlJs.contains(".bz2"))
             val manageProvidersJs = File(tmpOut, "scripts/manage-providers.mjs").readText()
             assertTrue(manageProvidersJs.contains("@earendil-works/pi-coding-agent"))
             assertTrue(manageProvidersJs.contains("dist/bundle/cli.js"))
+            assertTrue(manageProvidersJs.contains("installLocalVoice"))
         } finally {
             tmpOut.deleteRecursively()
         }
@@ -239,6 +257,7 @@ class PaseollyCoreTest {
         }
         val nodeFile = File(jniDir, "libnode_bin.so")
         assertTrue("Missing libnode_bin.so", nodeFile.exists())
+        assertTrue("Missing libffmpeg_bin.so", File(jniDir, "libffmpeg_bin.so").exists())
         val nodeRaw = nodeFile.readBytes().toString(Charsets.ISO_8859_1)
         assertFalse("Unpatched Termux sh in libnode_bin.so", nodeRaw.contains("/data/data/com.termux/files/usr/bin/sh"))
         assertFalse("Unpatched Termux bash in libnode_bin.so", nodeRaw.contains("/data/data/com.termux/files/usr/bin/bash"))

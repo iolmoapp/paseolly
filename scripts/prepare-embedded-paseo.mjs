@@ -28,6 +28,11 @@ const ANDROID_DIR = path.join(REPO_ROOT, "android");
 const JNI_DIR = path.join(ANDROID_DIR, "app/src/main/jniLibs/arm64-v8a");
 const ASSETS_DAEMON_DIR = path.join(ANDROID_DIR, "app/src/main/assets/paseo-daemon");
 const CACHE_DIR = path.join(os.tmpdir(), "paseolly-embedded-paseo-cache");
+const SHERPA_ONNX_VERSION = "1.13.8";
+const SHERPA_TERMUX_URL = `https://github.com/k2-fsa/sherpa-onnx/releases/download/v${SHERPA_ONNX_VERSION}/sherpa-onnx-v${SHERPA_ONNX_VERSION}-android-aarch64-termux-shared.tar.bz2`;
+const SHERPA_SRC_URL = `https://github.com/k2-fsa/sherpa-onnx/archive/refs/tags/v${SHERPA_ONNX_VERSION}.tar.gz`;
+const FFMPEG_VERSION = "7.1.1";
+const FFMPEG_SRC_URL = `https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n${FFMPEG_VERSION}.tar.gz`;
 
 const TERMUX_BASE = "https://packages.termux.dev/apt/termux-main";
 const TERMUX_PKGS = [
@@ -67,7 +72,7 @@ const SONAME_MAP = {
   "libzstd.so.1": "libzstd_1.so",
 };
 
-const ANDROID_SYS_LIBS = new Set(["libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so"]);
+const ANDROID_SYS_LIBS = new Set(["libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so", "libz.so"]);
 
 for (const [k, v] of Object.entries(SONAME_MAP)) {
   if (Buffer.byteLength(k) !== Buffer.byteLength(v)) {
@@ -379,6 +384,232 @@ function compileAndroidNodePty(clangxx, stageDir) {
   console.log(`Compiled Android ARM64 node-pty (${(fs.statSync(outNode).size / 1024).toFixed(0)} KB) -> ${outNode}`);
 }
 
+function compileAndroidSherpaOnnx(clangxx, stageDir) {
+  const sherpaCache = path.join(CACHE_DIR, `sherpa-onnx-${SHERPA_ONNX_VERSION}`);
+  const termuxDir = path.join(sherpaCache, "termux");
+  const termuxCapi = path.join(termuxDir, "lib/libsherpa-onnx-c-api.so");
+  if (!fs.existsSync(termuxCapi)) {
+    const bz2Path = path.join(sherpaCache, "termux.tar.bz2");
+    fetchFile(SHERPA_TERMUX_URL, bz2Path);
+    fs.rmSync(termuxDir, { recursive: true, force: true });
+    fs.mkdirSync(termuxDir, { recursive: true });
+    run("tar", ["-xjf", bz2Path, "--strip-components=1", "-C", termuxDir]);
+  }
+
+  const srcDir = path.join(sherpaCache, "src");
+  if (!fs.existsSync(path.join(srcDir, "sherpa-onnx-node-addon-api.cc"))) {
+    const srcTgz = path.join(sherpaCache, "src.tar.gz");
+    fetchFile(SHERPA_SRC_URL, srcTgz);
+    fs.rmSync(srcDir, { recursive: true, force: true });
+    fs.mkdirSync(srcDir, { recursive: true });
+    run("tar", [
+      "-xzf",
+      srcTgz,
+      "--strip-components=7",
+      "-C",
+      srcDir,
+      `sherpa-onnx-${SHERPA_ONNX_VERSION}/harmony-os/SherpaOnnxHar/sherpa_onnx/src/main/cpp`,
+    ]);
+  }
+
+  const napiHeadersCache = path.join(CACHE_DIR, "node-api-headers");
+  const napiIncludeDir = path.join(napiHeadersCache, "package/include");
+  if (!fs.existsSync(path.join(napiIncludeDir, "node_api.h"))) {
+    fs.mkdirSync(napiHeadersCache, { recursive: true });
+    run("npm", ["pack", "node-api-headers", "--silent"], { cwd: napiHeadersCache });
+    const tgz = fs.readdirSync(napiHeadersCache).find((f) => f.startsWith("node-api-headers-") && f.endsWith(".tgz"));
+    run("tar", ["-xzf", tgz], { cwd: napiHeadersCache });
+  }
+
+  const napiCppCache = path.join(CACHE_DIR, "node-addon-api-8");
+  const napiCppDir = path.join(napiCppCache, "package");
+  if (!fs.existsSync(path.join(napiCppDir, "napi.h"))) {
+    fs.mkdirSync(napiCppCache, { recursive: true });
+    run("npm", ["pack", "node-addon-api@8", "--silent"], { cwd: napiCppCache });
+    const tgz = fs.readdirSync(napiCppCache).find((f) => f.startsWith("node-addon-api-") && f.endsWith(".tgz"));
+    run("tar", ["-xzf", tgz], { cwd: napiCppCache });
+  }
+
+  const srcFiles = [
+    "audio-tagging.cc",
+    "keyword-spotting.cc",
+    "non-streaming-asr.cc",
+    "non-streaming-speaker-diarization.cc",
+    "non-streaming-speech-denoiser.cc",
+    "non-streaming-tts.cc",
+    "offline-punctuation.cc",
+    "online-punctuation.cc",
+    "streaming-speech-denoiser.cc",
+    "sherpa-onnx-node-addon-api.cc",
+    "speaker-identification.cc",
+    "spoken-language-identification.cc",
+    "streaming-asr.cc",
+    "vad.cc",
+    "version.cc",
+    "wave-reader.cc",
+    "wave-writer.cc",
+    "resampler.cc",
+  ].map((name) => path.join(srcDir, name));
+
+  // Keep APK lean: ship only the tiny (~580 KB) N-API bridge inside runtime.tgz;
+  // the 24 MB libonnxruntime.so + libsherpa-onnx-c-api.so download on-demand on phone.
+  const outDir = path.join(stageDir, "native/sherpa-onnx-android-arm64");
+  fs.mkdirSync(outDir, { recursive: true });
+  const outNode = path.join(outDir, "sherpa-onnx.node");
+  run(clangxx, [
+    "-std=c++17",
+    "-O2",
+    "-fPIC",
+    "-shared",
+    "-DNAPI_VERSION=8",
+    "-DNODE_ADDON_API_CPP_EXCEPTIONS",
+    "-DNODE_GYP_MODULE_NAME=sherpa_onnx",
+    `-I${napiIncludeDir}`,
+    `-I${napiCppDir}`,
+    `-I${path.join(termuxDir, "include")}`,
+    `-I${srcDir}`,
+    ...srcFiles,
+    `-L${path.join(termuxDir, "lib")}`,
+    "-lsherpa-onnx-c-api",
+    "-lonnxruntime",
+    "-llog",
+    "-Wl,-z,max-page-size=16384",
+    "-Wl,-rpath,$ORIGIN",
+    "-Wl,--unresolved-symbols=ignore-all",
+    "-s",
+    "-o",
+    outNode,
+  ]);
+
+  const allowedDeps = new Set([
+    ...ANDROID_SYS_LIBS,
+    "libsherpa-onnx-c-api.so",
+    "libonnxruntime.so",
+    "libc++_shared.so",
+  ]);
+  const { needed, runpath } = readElfDynamic(outNode);
+  for (const dep of needed) {
+    if (!allowedDeps.has(dep)) {
+      throw new Error(`Unexpected DT_NEEDED in sherpa-onnx.node: ${dep}`);
+    }
+  }
+  if (!needed.includes("libsherpa-onnx-c-api.so") || !needed.includes("libonnxruntime.so")) {
+    throw new Error(`sherpa-onnx.node missing required sherpa/onnxruntime DT_NEEDED: ${needed.join(", ")}`);
+  }
+  for (const rp of runpath) {
+    if (rp.includes("com.termux")) {
+      throw new Error(`Unpatched Termux RUNPATH in sherpa-onnx.node: ${rp}`);
+    }
+  }
+  fs.writeFileSync(path.join(outDir, "version.txt"), `${SHERPA_ONNX_VERSION}\n`, "utf8");
+  console.log(
+    `Compiled Android ARM64 sherpa-onnx.node v${SHERPA_ONNX_VERSION} (${(fs.statSync(outNode).size / 1024).toFixed(0)} KB) -> ${outNode}`,
+  );
+}
+
+function compileAndroidFfmpeg(clang, clangxx, outPath) {
+  const cachedBin = path.join(CACHE_DIR, `ffmpeg-${FFMPEG_VERSION}-android-arm64`);
+  if (!fs.existsSync(cachedBin)) {
+    const tcDir = path.dirname(clang);
+    const workDir = path.join(CACHE_DIR, `ffmpeg-${FFMPEG_VERSION}-build`);
+    const tgz = path.join(CACHE_DIR, `ffmpeg-n${FFMPEG_VERSION}.tar.gz`);
+    fetchFile(FFMPEG_SRC_URL, tgz);
+    fs.rmSync(workDir, { recursive: true, force: true });
+    fs.mkdirSync(workDir, { recursive: true });
+    run("tar", ["-xzf", tgz, "-C", workDir]);
+    const srcDir = path.join(workDir, `FFmpeg-n${FFMPEG_VERSION}`);
+    run(
+      "./configure",
+      [
+        `--prefix=${path.join(workDir, "out")}`,
+        "--enable-cross-compile",
+        "--target-os=android",
+        "--arch=aarch64",
+        "--cpu=armv8-a",
+        `--cc=${clang}`,
+        `--cxx=${clangxx}`,
+        `--ar=${path.join(tcDir, "llvm-ar")}`,
+        `--ranlib=${path.join(tcDir, "llvm-ranlib")}`,
+        `--strip=${path.join(tcDir, "llvm-strip")}`,
+        `--nm=${path.join(tcDir, "llvm-nm")}`,
+        "--extra-cflags=-O2 -fPIE",
+        "--extra-ldflags=-pie -Wl,-z,max-page-size=16384",
+        "--disable-doc",
+        "--disable-debug",
+        "--disable-everything",
+        "--disable-network",
+        "--disable-autodetect",
+        "--disable-avdevice",
+        "--disable-swscale",
+        "--disable-postproc",
+        "--disable-programs",
+        "--disable-vulkan",
+        "--disable-asm",
+        "--enable-ffmpeg",
+        "--enable-small",
+        "--enable-zlib",
+        "--enable-swresample",
+        "--enable-avfilter",
+        "--enable-protocol=file,pipe",
+        "--enable-demuxer=mov,matroska,ogg,mp3,wav,flac,aac,amr,caf",
+        "--enable-parser=aac,aac_latm,opus,vorbis,mpegaudio,flac",
+        "--enable-decoder=aac,aac_latm,opus,vorbis,mp3,mp3float,flac,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s32le,pcm_f32le,pcm_u8,alac,amrnb,amrwb",
+        "--enable-muxer=wav,pcm_s16le",
+        "--enable-encoder=pcm_s16le",
+        "--enable-filter=aresample,aformat,anull,volume",
+      ],
+      { cwd: srcDir },
+    );
+    const jobs = Math.max(2, os.cpus().length);
+    run("make", [`-j${jobs}`, "ffmpeg"], { cwd: srcDir });
+    run(path.join(tcDir, "llvm-strip"), ["ffmpeg"], { cwd: srcDir });
+    fs.copyFileSync(path.join(srcDir, "ffmpeg"), cachedBin);
+    fs.chmodSync(cachedBin, 0o755);
+  }
+  fs.copyFileSync(cachedBin, outPath);
+  fs.chmodSync(outPath, 0o755);
+  const kb = Math.round(fs.statSync(outPath).size / 1024);
+  console.log(`Staged Bionic Android ARM64 audio ffmpeg ${FFMPEG_VERSION} (${kb} KB) -> ${outPath}`);
+}
+
+function patchPaseoSherpaAndroid(stageDir) {
+  const runtimeEnvPath = path.join(
+    stageDir,
+    "node_modules/@getpaseo/server/dist/server/server/speech/providers/local/sherpa/sherpa-runtime-env.js",
+  );
+  if (!fs.existsSync(runtimeEnvPath)) {
+    throw new Error(`sherpa-runtime-env.js not found at ${runtimeEnvPath}`);
+  }
+  let envSrc = fs.readFileSync(runtimeEnvPath, "utf8");
+  if (!envSrc.includes('platform === "android"')) {
+    const nextEnvSrc = envSrc.replace(
+      'if (platform === "linux")',
+      'if (platform === "linux" || platform === "android")',
+    );
+    if (nextEnvSrc === envSrc) {
+      throw new Error(`Failed patching Android LD_LIBRARY_PATH in ${runtimeEnvPath}`);
+    }
+    fs.writeFileSync(runtimeEnvPath, nextEnvSrc, "utf8");
+  }
+
+  const downloaderPath = path.join(
+    stageDir,
+    "node_modules/@getpaseo/server/dist/server/server/speech/providers/local/sherpa/model-downloader.js",
+  );
+  if (fs.existsSync(downloaderPath)) {
+    let dlSrc = fs.readFileSync(downloaderPath, "utf8");
+    const target = 'spawnProcess("tar", ["xf", archivePath, "-C", destDir]';
+    if (dlSrc.includes(target)) {
+      dlSrc = dlSrc.replace(
+        target,
+        'spawnProcess("tar", [archivePath.endsWith(".bz2") ? "xjf" : "xf", archivePath, "-C", destDir]',
+      );
+      fs.writeFileSync(downloaderPath, dlSrc, "utf8");
+    }
+  }
+  console.log("Patched @getpaseo/server local speech runtime for Android ARM64");
+}
+
 function patchPaseoTerminalSocketPaths(stageDir) {
   // Android app data paths (/data/user/0/com.paseolly.app/files/paseo-home/terminal-worker/sock/)
   // are 68 bytes, so the upstream 67-byte socket filename overflows Linux's 108-byte sun_path limit.
@@ -631,10 +862,11 @@ for deb in sys.argv[2:]:
   fs.copyFileSync(esbuildBin, path.join(JNI_DIR, "libesbuild.so"));
   fs.chmodSync(path.join(JNI_DIR, "libesbuild.so"), 0o755);
 
-  // Compile 16 KB-aligned core NDK C trampolines
+  // Compile 16 KB-aligned core NDK C trampolines & minimal Bionic audio-only ffmpeg
   compileNodeTrampoline(clang, path.join(JNI_DIR, "libnpm_bin.so"), "npm/bin/npm-cli.js");
   compileNodeTrampoline(clang, path.join(JNI_DIR, "libnpx_bin.so"), "npm/bin/npx-cli.js");
   compileNodeTrampoline(clang, path.join(JNI_DIR, "libpaseo_bin.so"), "node_modules/@getpaseo/cli/bin/paseo");
+  compileAndroidFfmpeg(clang, clangxx, path.join(JNI_DIR, "libffmpeg_bin.so"));
 
   // 3. Audit EVERY ELF in jniLibs/arm64-v8a/ (closed deps + 16 KB PT_LOAD alignment!)
   const jniFiles = new Set(fs.readdirSync(JNI_DIR));
@@ -699,6 +931,8 @@ for deb in sys.argv[2:]:
   }
   // Cross-compile native Android ARM64 node-pty (prebuilds/android-arm64/pty.node) for interactive Paseo terminals.
   compileAndroidNodePty(clangxx, stageDir);
+  // Cross-compile tiny (~580 KB) Android ARM64 sherpa-onnx.node bridge for on-demand Local Voice (Whisper + Kokoro).
+  compileAndroidSherpaOnnx(clangxx, stageDir);
   const tsLibDir = path.join(dstNm, "typescript/lib");
   if (fs.existsSync(tsLibDir)) {
     for (const entry of fs.readdirSync(tsLibDir)) {
@@ -728,6 +962,7 @@ for dirpath, dirnames, filenames in os.walk(root):
 
   patchPaseoHostNameJs(stageDir);
   patchPaseoTerminalSocketPaths(stageDir);
+  patchPaseoSherpaAndroid(stageDir);
 
   // Bundle tiny Antigravitly plugin (2.9 MB) + on-phone provider auto-installer script
   const antigravitlyVer = stageAntigravitlyPlugin(stageDir);
@@ -773,6 +1008,7 @@ for dirpath, dirnames, filenames in os.walk(root):
     native: nativeVersions,
     js: {
       antigravitly: antigravitlyVer,
+      "sherpa-onnx": SHERPA_ONNX_VERSION,
     },
   };
   fs.writeFileSync(path.join(stageDir, "bundled-versions.json"), JSON.stringify(bundledVersions, null, 2) + "\n", "utf8");

@@ -28,6 +28,7 @@ import com.paseolly.app.daemon.LocalDaemonStatus
 import com.paseolly.app.daemon.LocalPaseoDaemonManager
 import com.paseolly.app.ui.MainActivity
 import com.paseolly.app.updater.HybridUpdater
+import com.paseolly.app.updater.LocalVoiceState
 import com.paseolly.app.updater.UpdateActionKind
 import com.paseolly.app.updater.UpdateCheckResult
 import kotlinx.coroutines.CoroutineScope
@@ -43,6 +44,7 @@ data class PaseollyUiState(
     val daemonStatus: LocalDaemonStatus = LocalDaemonStatus(),
     val accessSnapshot: AccessSnapshot = AccessSnapshot(),
     val batteryUnrestricted: Boolean = false,
+    val localVoiceState: LocalVoiceState = LocalVoiceState(),
     val updateState: UpdateCheckResult = UpdateCheckResult(),
 )
 
@@ -65,6 +67,7 @@ class PaseoDaemonService : Service() {
     private var isForegroundActive = false
     @Volatile private var autoInstallAttempted = false
     @Volatile private var providerOpRunning = false
+    @Volatile private var localVoiceOpRunning = false
 
     private val notificationWatchdogRunnable = object : Runnable {
         override fun run() {
@@ -125,6 +128,7 @@ class PaseoDaemonService : Service() {
                     relayEnabled = loaded.relayEnabled,
                 ),
                 batteryUnrestricted = queryBatteryUnrestricted(),
+                localVoiceState = updater.loadLocalVoiceState(),
                 updateState = UpdateCheckResult(
                     actionKind = if (initialMissing.isNotEmpty()) {
                         UpdateActionKind.INSTALL_MISSING_PROVIDERS
@@ -275,7 +279,12 @@ class PaseoDaemonService : Service() {
     }
 
     fun refreshBatteryStatus() {
-        updateState { copy(batteryUnrestricted = queryBatteryUnrestricted()) }
+        updateState {
+            copy(
+                batteryUnrestricted = queryBatteryUnrestricted(),
+                localVoiceState = if (localVoiceOpRunning) localVoiceState else updater.loadLocalVoiceState(),
+            )
+        }
     }
 
     fun restartDaemon() {
@@ -505,6 +514,93 @@ class PaseoDaemonService : Service() {
                 runCatching { if (wl?.isHeld == true) wl.release() }
             }
             providerOpRunning = false
+            mainHandler.post { onDone(res.first, res.second) }
+        }
+    }
+
+    fun installLocalVoice(onDone: (Boolean, String) -> Unit = { _, _ -> }) {
+        if (localVoiceOpRunning) {
+            onDone(false, "Local Voice installation already in progress")
+            return
+        }
+        localVoiceOpRunning = true
+        updateState {
+            copy(
+                localVoiceState = updater.loadLocalVoiceState(
+                    busy = true,
+                    progressPercent = 0,
+                    detail = "Downloading sherpa-onnx (~24 MB)…",
+                ),
+            )
+        }
+        scope.launch {
+            val wl = runCatching {
+                powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Paseolly:LocalVoiceInstall").apply {
+                    setReferenceCounted(false)
+                    acquire(10 * 60_000L)
+                }
+            }.getOrNull()
+            val res = try {
+                runCatching {
+                    val ver = updater.installLocalVoice { step, pct ->
+                        updateState {
+                            copy(
+                                localVoiceState = localVoiceState.copy(
+                                    busy = true,
+                                    progressPercent = pct,
+                                    detail = step,
+                                    error = "",
+                                ),
+                            )
+                        }
+                    }
+                    if (currentState().settings.daemonEnabled) {
+                        daemon.restart()
+                    }
+                    val msg = "Local Voice v$ver installed — download Whisper Turbo & Kokoro in Paseo Settings → Voice"
+                    updateState {
+                        copy(localVoiceState = updater.loadLocalVoiceState(detail = "Ready · v$ver"))
+                    }
+                    true to msg
+                }.getOrElse { err ->
+                    val msg = err.message ?: "Local Voice installation failed"
+                    daemon.appendLog("Local Voice install failed: $msg")
+                    updateState {
+                        copy(localVoiceState = updater.loadLocalVoiceState(error = msg))
+                    }
+                    false to msg
+                }
+            } finally {
+                runCatching { if (wl?.isHeld == true) wl.release() }
+            }
+            localVoiceOpRunning = false
+            mainHandler.post { onDone(res.first, res.second) }
+        }
+    }
+
+    fun removeLocalVoice(onDone: (Boolean, String) -> Unit = { _, _ -> }) {
+        if (localVoiceOpRunning) {
+            onDone(false, "Local Voice operation in progress")
+            return
+        }
+        localVoiceOpRunning = true
+        updateState {
+            copy(localVoiceState = localVoiceState.copy(busy = true, detail = "Removing Local Voice runtime…", error = ""))
+        }
+        scope.launch {
+            val res = runCatching {
+                updater.removeLocalVoice()
+                if (currentState().settings.daemonEnabled) {
+                    daemon.restart()
+                }
+                updateState { copy(localVoiceState = updater.loadLocalVoiceState()) }
+                true to "Removed Local Voice runtime"
+            }.getOrElse { err ->
+                val msg = err.message ?: "Failed removing Local Voice runtime"
+                updateState { copy(localVoiceState = updater.loadLocalVoiceState(error = msg)) }
+                false to msg
+            }
+            localVoiceOpRunning = false
             mainHandler.post { onDone(res.first, res.second) }
         }
     }

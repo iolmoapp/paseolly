@@ -5,14 +5,15 @@
 <h1 align="center">Paseolly</h1>
 
 <p align="center">
-  Run a full native <strong>Paseo daemon</strong> (<code>@getpaseo/server</code>) directly on your Android phone — zero root, zero Termux, lean ~85 MB APK, Control Center quick toggle, automatic on-phone install &amp; updates for all 6 AI coding providers.
+  Run a full native <strong>Paseo daemon</strong> (<code>@getpaseo/server</code>) directly on your Android phone — zero root, zero Termux, lean ~94 MB APK, Control Center quick toggle, automatic on-phone install &amp; updates for all 6 AI coding providers, and optional on-demand local <strong>Whisper Turbo &amp; Kokoro</strong> voice.
 </p>
 
 ---
 
 ## Highlights
 
-- **Lean Core Android ARM64 Paseo Daemon (`127.0.0.1:6767`):** Pre-installs only the core runtime that cannot self-bootstrap — Node.js 24 LTS, Git, Ripgrep, `xz`, esbuild, npm, `@getpaseo/server`, and `antigravitly` — keeping the APK **~85 MB** (down from 400 MB) and 100% 16 KB page-aligned.
+- **Lean Core Android ARM64 Paseo Daemon (`127.0.0.1:6767`):** Pre-installs only the core runtime that cannot self-bootstrap — Node.js 24 LTS, Git, Ripgrep, `xz`, minimal Bionic audio `ffmpeg` (1.8 MB), esbuild, npm, `@getpaseo/server`, native `node-pty`, and `antigravitly` — keeping the APK **~95 MB** (down from 400 MB) and 100% 16 KB page-aligned.
+- **On-Demand Local Voice (`sherpa-onnx` · Whisper Turbo + Kokoro):** Tap **Install** under **Local Voice** to download the native Android ARM64 `sherpa-onnx` runtime (~24 MB) on demand so the APK stays lean. Paired with the bundled Bionic audio `ffmpeg`, it unlocks 100% local speech-to-text (**Whisper Turbo**), dictation (`.m4a`/`.webm` → 16 kHz WAV), and text-to-speech (**Kokoro**) for Paseo Voice Mode, **Vocally**, and **Ringly**.
 - **Auto-Installed on First Open (All 6 AI Providers):** Uses Android's Termux-proven `targetSdk 28` execution model (sideload-compatible on Android 8–16 / HyperOS) so **Claude Code**, **Codex**, **OpenCode** (+ Bun), **Pi**, **Antigravity (`agy`)**, and **Gem CLI** download, patch, and install automatically into app storage upon first launch — with live per-provider progress.
 - **Control Center Quick Settings Tile:** Add the **Paseolly** tile to Android / HyperOS Control Center (one tap inside the app on Android 13+) to toggle your on-phone Paseo daemon ON or OFF right from the shade.
 - **Live Host Name Sync & Optional Password:** Defaults to hostname **`Local`** (renaming in Paseolly updates Paseo's daemon hostname immediately) and **no password required** on `127.0.0.1:6767` — or enter your own optional password with the inline copy button.

@@ -61,6 +61,15 @@ data class ProviderInstallOutcome(
     val failedSummary: List<String>,
 )
 
+data class LocalVoiceState(
+    val installed: Boolean = false,
+    val version: String = "",
+    val busy: Boolean = false,
+    val progressPercent: Int = -1,
+    val detail: String = "",
+    val error: String = "",
+)
+
 /**
  * 2-Tier Hybrid Installer & Auto-Updater for Paseolly:
  *  - Tier 1 (On-Phone): All 6 AI providers (`gem`, `claude`, `pi`, `opencode`+`bun`, `codex`, `agy`)
@@ -277,6 +286,68 @@ class HybridUpdater(
             installedSummary = installedList,
             failedSummary = failedList,
         )
+    }
+
+    fun loadLocalVoiceState(
+        busy: Boolean = false,
+        progressPercent: Int = -1,
+        detail: String = "",
+        error: String = "",
+    ): LocalVoiceState {
+        val installed = daemon.isLocalVoiceInstalled()
+        val overrides = readOverridesVersionsJson()
+        val ver = if (installed) {
+            overrides.optString("local-voice", "1.13.8").trim().ifBlank { "1.13.8" }
+        } else {
+            ""
+        }
+        return LocalVoiceState(
+            installed = installed,
+            version = ver,
+            busy = busy,
+            progressPercent = progressPercent,
+            detail = detail,
+            error = error,
+        )
+    }
+
+    fun installLocalVoice(
+        onProgress: (step: String, pct: Int) -> Unit,
+    ): String {
+        daemon.ensureRuntimeReadySync()
+        var installedVer = ""
+        var failureMsg = ""
+        runProviderManager(listOf("install", "local-voice")) { ev ->
+            when (ev.optString("type")) {
+                "progress" -> {
+                    val step = ev.optString("step", "Installing Local Voice…")
+                    val pct = ev.optInt("pct", -1)
+                    onProgress(step, pct)
+                }
+                "done" -> {
+                    installedVer = ev.optString("version", "1.13.8").trim().ifBlank { "1.13.8" }
+                    daemon.refreshProviderLinks()
+                    onProgress("Local Voice v$installedVer ready", 100)
+                }
+                "error" -> {
+                    failureMsg = ev.optString("error", "Local Voice install failed")
+                }
+            }
+        }
+        daemon.refreshProviderLinks()
+        if (failureMsg.isNotBlank()) {
+            throw IllegalStateException(failureMsg)
+        }
+        if (!daemon.isLocalVoiceInstalled()) {
+            throw IllegalStateException("Local Voice files missing after installation")
+        }
+        return installedVer.ifBlank { loadLocalVoiceState().version.ifBlank { "1.13.8" } }
+    }
+
+    fun removeLocalVoice() {
+        daemon.ensureRuntimeReadySync()
+        runProviderManager(listOf("remove", "local-voice")) { }
+        daemon.refreshProviderLinks()
     }
 
     fun downloadApkForInstall(

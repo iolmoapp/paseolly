@@ -107,6 +107,8 @@ class LocalPaseoDaemonManager(
     val daemonDir = File(context.filesDir, "paseo-daemon")
     val overridesDir = File(context.filesDir, "paseo-daemon-overrides")
     val overridesBinDir = File(overridesDir, "bin")
+    val overridesNodeModulesDir = File(overridesDir, "node_modules")
+    val sherpaNativeDir = File(overridesNodeModulesDir, "sherpa-onnx-android-arm64")
     val binDir = File(daemonDir, "bin")
     private val gitCoreDir = File(daemonDir, "git-core")
     val paseoHomeDir = File(context.filesDir, "paseo-home")
@@ -127,6 +129,22 @@ class LocalPaseoDaemonManager(
     fun currentStatus(): LocalDaemonStatus = currentStatus
     fun isRunning(): Boolean = currentStatus.state == LocalDaemonState.RUNNING
     fun isWantRunning(): Boolean = wantRunning
+
+    fun isLocalVoiceInstalled(): Boolean {
+        val coreOk = File(sherpaNativeDir, "sherpa-onnx.node").exists() &&
+            File(sherpaNativeDir, "libsherpa-onnx-c-api.so").exists() &&
+            File(sherpaNativeDir, "libonnxruntime.so").exists() &&
+            File(overridesNodeModulesDir, "sherpa-onnx-node/package.json").exists()
+        if (!coreOk) return false
+        val expectedVer = runCatching {
+            File(daemonDir, "native/sherpa-onnx-android-arm64/version.txt").readText().trim()
+        }.getOrNull().orEmpty()
+        if (expectedVer.isBlank()) return true
+        val installedVer = runCatching {
+            JSONObject(File(sherpaNativeDir, "package.json").readText()).optString("version", "").trim()
+        }.getOrNull().orEmpty()
+        return installedVer.isBlank() || installedVer == expectedVer
+    }
 
     fun start(relayEnabled: Boolean, hostName: String = hostNameValue) {
         relayEnabledFlag = relayEnabled
@@ -663,6 +681,7 @@ class LocalPaseoDaemonManager(
             "git" to "libgit_bin.so",
             "rg" to "librg_bin.so",
             "xz" to "libxz_bin.so",
+            "ffmpeg" to "libffmpeg_bin.so",
         )
         val links = ArrayList<Pair<File, File>>()
         for ((name, libName) in coreTools) {
@@ -681,6 +700,7 @@ class LocalPaseoDaemonManager(
         }
 
         // Auto-installed on-phone provider binaries & wrappers (claude, codex, opencode, bun, pi, agy, gem)
+        runCatching { File(overridesBinDir, "ffmpeg").delete() }
         val providerBins = listOf("claude", "codex", "opencode", "bun", "pi", "agy", "gem")
         for (name in providerBins) {
             val target = File(overridesBinDir, name)
@@ -694,6 +714,22 @@ class LocalPaseoDaemonManager(
         val gemDir = File(overridesDir, "providers/gem")
         if (File(gemDir, "bin/gem.mjs").exists()) {
             links.add(File(localShareDir, "gem") to gemDir)
+        }
+
+        // Expose optional on-demand sherpa-onnx runtime inside daemon node_modules so both
+        // @getpaseo/server (built-in Voice Mode) and plugins (Vocally) resolve require("sherpa-onnx-node").
+        val daemonNodeModules = File(daemonDir, "node_modules")
+        if (daemonNodeModules.isDirectory) {
+            val localVoiceReady = isLocalVoiceInstalled()
+            for (pkgName in listOf("sherpa-onnx-node", "sherpa-onnx-android-arm64")) {
+                val linkFile = File(daemonNodeModules, pkgName)
+                val targetDir = File(overridesNodeModulesDir, pkgName)
+                if (localVoiceReady && targetDir.isDirectory) {
+                    links.add(linkFile to targetDir)
+                } else {
+                    runCatching { linkFile.delete() }
+                }
+            }
         }
 
         for ((link, target) in links) {
@@ -789,6 +825,7 @@ class LocalPaseoDaemonManager(
             bcryptHash = bcryptHash,
             relayEnabled = relayEnabled,
             antigravitlyPluginPath = if (antigravitlyDir.exists()) antigravitlyDir.absolutePath else "",
+            localVoiceInstalled = isLocalVoiceInstalled(),
         )
         val tmp = File(paseoHomeDir, "config.json.tmp")
         tmp.writeText(updated)
@@ -798,7 +835,12 @@ class LocalPaseoDaemonManager(
     fun applyDaemonEnvironment(env: MutableMap<String, String>) {
         val certPath = File(daemonDir, "cert.pem").absolutePath
         val opensslConf = File(daemonDir, "openssl.cnf")
-        env["LD_LIBRARY_PATH"] = nativeLibDir.absolutePath
+        env["LD_LIBRARY_PATH"] = if (isLocalVoiceInstalled()) {
+            "${sherpaNativeDir.absolutePath}:${nativeLibDir.absolutePath}"
+        } else {
+            nativeLibDir.absolutePath
+        }
+        env["NODE_PATH"] = "${overridesNodeModulesDir.absolutePath}:${File(daemonDir, "node_modules").absolutePath}"
         env["PASEOLLY_LIB_DIR"] = nativeLibDir.absolutePath
         env["PASEOLLY_DAEMON_DIR"] = daemonDir.absolutePath
         env["PASEOLLY_OVERRIDES_DIR"] = overridesDir.absolutePath
@@ -990,6 +1032,7 @@ class LocalPaseoDaemonManager(
             bcryptHash: String,
             relayEnabled: Boolean,
             antigravitlyPluginPath: String = "",
+            localVoiceInstalled: Boolean = false,
         ): String {
             val root = existingJson?.let { runCatching { JSONObject(it) }.getOrNull() } ?: JSONObject()
 
@@ -1012,10 +1055,10 @@ class LocalPaseoDaemonManager(
             daemon.put("relay", relay)
             root.put("daemon", daemon)
 
-            // Disable desktop ONNX speech model downloads on phone.
+            // Enable local dictation when optional sherpa-onnx runtime is installed; otherwise keep disabled.
             val features = root.optJSONObject("features") ?: JSONObject()
             val dictation = features.optJSONObject("dictation") ?: JSONObject()
-            dictation.put("enabled", false)
+            dictation.put("enabled", localVoiceInstalled)
             features.put("dictation", dictation)
             root.put("features", features)
 
