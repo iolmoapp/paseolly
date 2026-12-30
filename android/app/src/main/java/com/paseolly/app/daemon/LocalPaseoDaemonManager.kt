@@ -32,6 +32,51 @@ enum class LocalDaemonState {
     ERROR,
 }
 
+data class AccessDeviceInfo(
+    val id: String,
+    val label: String,
+    val clientType: String,
+    val lastUsedAt: String,
+)
+
+data class AccessInvitationInfo(
+    val id: String,
+    val kind: String,
+    val target: String,
+    val expiresAt: String,
+)
+
+data class AccessAccountInfo(
+    val id: String,
+    val label: String,
+    val role: String,
+    val service: Boolean = false,
+    val devices: List<AccessDeviceInfo>,
+)
+
+data class AccessSnapshot(
+    val loaded: Boolean = false,
+    val mode: String = "open",
+    val relayRequiresAuth: Boolean = false,
+    val ownerLabel: String = "Owner",
+    val accounts: List<AccessAccountInfo> = emptyList(),
+    val invitations: List<AccessInvitationInfo> = emptyList(),
+    val error: String = "",
+) {
+    val accessControlOn: Boolean get() = mode == "protected"
+    val ownerAccount: AccessAccountInfo? get() = accounts.firstOrNull { it.id == "owner" } ?: accounts.firstOrNull { !it.service }
+    val otherAccounts: List<AccessAccountInfo>
+        get() = accounts.filter { it.id != (ownerAccount?.id ?: "owner") && !it.service && it.role != "service" }
+}
+
+data class CreatedInviteResult(
+    val invitationId: String,
+    val token: String,
+    val expiresAt: String,
+    val appUrl: String,
+    val relayUri: String,
+)
+
 data class LocalDaemonStatus(
     val state: LocalDaemonState = LocalDaemonState.STOPPED,
     val detail: String = "Stopped",
@@ -260,6 +305,162 @@ class LocalPaseoDaemonManager(
                 onResult("", err.message ?: "Failed generating pairing link")
             }
         }
+    }
+
+    fun fetchAccessSnapshot(onResult: (AccessSnapshot) -> Unit) {
+        scope.launch {
+            var lastErr: Throwable? = null
+            for (attempt in 0..3) {
+                val res = runCatching {
+                    ensureRuntimeReadySync()
+                    val statusJson = runPaseoAccessCliSync(listOf("status"))
+                    val lsJson = runPaseoAccessCliSync(listOf("ls"))
+                    parseAccessSnapshot(statusJson, lsJson)
+                }
+                if (res.isSuccess) {
+                    onResult(res.getOrThrow())
+                    return@launch
+                }
+                val err = res.exceptionOrNull()
+                lastErr = err
+                val msg = err?.message.orEmpty()
+                val transient = msg.contains("503") ||
+                    msg.contains("not ready", ignoreCase = true) ||
+                    msg.contains("ENOENT") ||
+                    msg.contains("DAEMON_NOT_READY")
+                if (!transient || attempt == 3) break
+                delay(2_000L)
+            }
+            appendLog("Access status error: ${lastErr?.message}")
+            onResult(AccessSnapshot(loaded = false, error = lastErr?.message ?: "Failed reading access state"))
+        }
+    }
+
+    fun setAccessControlEnabled(enabled: Boolean, onResult: (Boolean, String?) -> Unit) {
+        scope.launch {
+            val res = runCatching {
+                ensureRuntimeReadySync()
+                runPaseoAccessCliSync(listOf(if (enabled) "enable" else "disable"))
+            }
+            res.onSuccess {
+                appendLog("Access control -> ${if (enabled) "protected" else "open"}")
+                onResult(true, null)
+            }.onFailure { err ->
+                appendLog("Access toggle error: ${err.message}")
+                onResult(false, err.message ?: "Failed changing access control")
+            }
+        }
+    }
+
+    fun createDeviceInvite(
+        accountName: String? = null,
+        role: String = "collaborator",
+        expires: String = "24h",
+        onResult: (CreatedInviteResult?, String?) -> Unit,
+    ) {
+        scope.launch {
+            val res = runCatching {
+                ensureRuntimeReadySync()
+                val needEnableRelay = !relayEnabledFlag
+                if (needEnableRelay) {
+                    relayEnabledFlag = true
+                    store.setRelayEnabled(true)
+                    val hash = ensureBcryptHash(store.getPassword())
+                    writeOrUpdateConfigJson(hash, relayEnabled = true)
+                    if (wantRunning) {
+                        restart(relayEnabled = true, hostName = hostNameValue)
+                        var waited = 0
+                        while (waited < 10_000 && !isPortOpen("127.0.0.1", LISTEN_PORT)) {
+                            delay(300L)
+                            waited += 300
+                        }
+                        delay(600L)
+                    }
+                }
+                val args = ArrayList<String>().apply {
+                    add("invite")
+                    if (accountName.isNullOrBlank()) {
+                        add("--add-device")
+                        add("owner")
+                    } else {
+                        add("--account")
+                        add(accountName.trim())
+                        add("--role")
+                        add(if (role == "owner") "owner" else "collaborator")
+                    }
+                    add("--expires")
+                    add(expires)
+                }
+                val json = runPaseoAccessCliSync(args)
+                parseCreatedInvite(json)
+            }
+            res.onSuccess { invite ->
+                appendLog("Created invite ${invite.invitationId} (expires ${invite.expiresAt})")
+                onResult(invite, null)
+            }.onFailure { err ->
+                appendLog("Create invite error: ${err.message}")
+                onResult(null, err.message ?: "Failed creating invite")
+            }
+        }
+    }
+
+    fun revokeAccessTarget(targetId: String, onResult: (Boolean, String?) -> Unit) {
+        scope.launch {
+            val res = runCatching {
+                ensureRuntimeReadySync()
+                runPaseoAccessCliSync(listOf("revoke", targetId))
+            }
+            res.onSuccess {
+                appendLog("Revoked access target $targetId")
+                onResult(true, null)
+            }.onFailure { err ->
+                appendLog("Revoke error ($targetId): ${err.message}")
+                onResult(false, err.message ?: "Failed revoking $targetId")
+            }
+        }
+    }
+
+    private fun runPaseoAccessCliSync(subArgs: List<String>): JSONObject {
+        val nodeBin = File(nativeLibDir, "libnode_bin.so")
+        val cliEntry = File(daemonDir, "node_modules/@getpaseo/cli/bin/paseo")
+        if (!nodeBin.exists() || !cliEntry.exists()) {
+            throw IllegalStateException("Paseo runtime not ready yet")
+        }
+        val cmd = ArrayList<String>().apply {
+            add(nodeBin.absolutePath)
+            add(cliEntry.absolutePath)
+            add("access")
+            addAll(subArgs)
+            add("--json")
+            add("--home")
+            add(paseoHomeDir.absolutePath)
+        }
+        val pb = ProcessBuilder(cmd)
+        pb.directory(daemonDir)
+        applyDaemonEnvironment(pb.environment())
+        val pw = store.getPassword().trim()
+        if (pw.isNotEmpty()) {
+            pb.environment()["PASEO_PASSWORD"] = pw
+        }
+        val proc = pb.start()
+        val out = proc.inputStream.bufferedReader().readText().trim()
+        val err = proc.errorStream.bufferedReader().readText().trim()
+        val code = proc.waitFor()
+        val parsed = extractJsonObject(out) ?: extractJsonObject(err)
+        if (code != 0 || parsed == null) {
+            val errMsg = parsed?.optJSONObject("error")?.optString("message")
+                ?.ifBlank { parsed.optString("message") }
+                ?: (err.ifBlank { out }).take(180)
+            throw IllegalStateException(errMsg.ifBlank { "paseo access ${subArgs.firstOrNull().orEmpty()} failed ($code)" })
+        }
+        return parsed
+    }
+
+    private fun extractJsonObject(raw: String): JSONObject? {
+        val trimmed = raw.trim()
+        val idx = trimmed.indexOf('{')
+        if (idx < 0) return null
+        return runCatching { JSONObject(trimmed.substring(idx)) }.getOrNull()
     }
 
     private fun extractPairingUrlFromOutput(raw: String): String {
@@ -693,6 +894,84 @@ class LocalPaseoDaemonManager(
         const val LISTEN_PORT = 6767
         const val LISTEN_ADDR = "127.0.0.1:$LISTEN_PORT"
         private const val MAX_LOG_LINES = 100
+
+        fun parseAccessSnapshot(statusJson: JSONObject, lsJson: JSONObject): AccessSnapshot {
+            val mode = statusJson.optString("mode", "open").trim().ifBlank { "open" }
+            val relayRequiresAuth = statusJson.optBoolean("relayRequiresAuth", mode == "protected")
+            val ownerLabel = statusJson.optJSONObject("account")?.optString("label", "Owner")?.ifBlank { "Owner" } ?: "Owner"
+
+            val accounts = ArrayList<AccessAccountInfo>()
+            val accArr = lsJson.optJSONArray("accounts")
+            if (accArr != null) {
+                for (i in 0 until accArr.length()) {
+                    val a = accArr.optJSONObject(i) ?: continue
+                    val devs = ArrayList<AccessDeviceInfo>()
+                    val devArr = a.optJSONArray("devices")
+                    if (devArr != null) {
+                        for (j in 0 until devArr.length()) {
+                            val d = devArr.optJSONObject(j) ?: continue
+                            val id = d.optString("id", "").trim()
+                            if (id.isEmpty()) continue
+                            devs.add(
+                                AccessDeviceInfo(
+                                    id = id,
+                                    label = d.optString("label", "Device").trim().ifBlank { "Device" },
+                                    clientType = d.optString("clientType", "app").trim().ifBlank { "app" },
+                                    lastUsedAt = d.optString("lastUsedAt", "").trim(),
+                                ),
+                            )
+                        }
+                    }
+                    accounts.add(
+                        AccessAccountInfo(
+                            id = a.optString("id", "").trim(),
+                            label = a.optString("label", "Owner").trim().ifBlank { "Owner" },
+                            role = a.optString("role", "owner").trim().ifBlank { "owner" },
+                            service = a.optBoolean("service", false),
+                            devices = devs,
+                        ),
+                    )
+                }
+            }
+
+            val invitations = ArrayList<AccessInvitationInfo>()
+            val invArr = lsJson.optJSONArray("invitations")
+            if (invArr != null) {
+                for (i in 0 until invArr.length()) {
+                    val inv = invArr.optJSONObject(i) ?: continue
+                    val id = inv.optString("id", "").trim()
+                    if (id.isEmpty()) continue
+                    invitations.add(
+                        AccessInvitationInfo(
+                            id = id,
+                            kind = inv.optString("kind", "").trim(),
+                            target = inv.optString("target", "").trim(),
+                            expiresAt = inv.optString("expiresAt", "").trim(),
+                        ),
+                    )
+                }
+            }
+
+            return AccessSnapshot(
+                loaded = true,
+                mode = mode,
+                relayRequiresAuth = relayRequiresAuth,
+                ownerLabel = ownerLabel,
+                accounts = accounts,
+                invitations = invitations,
+            )
+        }
+
+        fun parseCreatedInvite(json: JSONObject): CreatedInviteResult {
+            val links = json.optJSONObject("links")
+            return CreatedInviteResult(
+                invitationId = json.optString("invitationId", "").trim(),
+                token = json.optString("token", "").trim(),
+                expiresAt = json.optString("expiresAt", "").trim(),
+                appUrl = links?.optString("app", "")?.trim().orEmpty(),
+                relayUri = links?.optString("relay", "")?.trim().orEmpty(),
+            )
+        }
 
         /**
          * Merges Paseolly phone-daemon invariants into `$PASEO_HOME/config.json`

@@ -134,9 +134,80 @@ class PaseollyCoreTest {
             val hostNameJs = File(tmpOut, "node_modules/@getpaseo/server/dist/server/server/host-name.js").readText()
             assertTrue(hostNameJs.contains("host-name.txt"))
             assertTrue(hostNameJs.contains("\"Local\""))
+            val manageProvidersJs = File(tmpOut, "scripts/manage-providers.mjs").readText()
+            assertTrue(manageProvidersJs.contains("@earendil-works/pi-coding-agent"))
+            assertTrue(manageProvidersJs.contains("dist/bundle/cli.js"))
         } finally {
             tmpOut.deleteRecursively()
         }
+    }
+
+    @Test
+    fun parsesPaseoAccessSnapshotAndInviteResponses() {
+        val statusJson = JSONObject(
+            """
+            {
+              "mode": "protected",
+              "relayRequiresAuth": true,
+              "account": { "id": "owner", "service": false, "label": "Owner" }
+            }
+            """.trimIndent(),
+        )
+        val lsJson = JSONObject(
+            """
+            {
+              "accounts": [
+                {
+                  "id": "owner",
+                  "label": "Owner",
+                  "role": "owner",
+                  "service": false,
+                  "devices": [
+                    { "id": "cred_123", "label": "25053PC47G", "clientType": "app", "lastUsedAt": "2026-12-30T07:00:00.000Z" }
+                  ]
+                },
+                {
+                  "id": "acc_plugin",
+                  "label": "cloudflared-tunnel",
+                  "role": "service",
+                  "service": true,
+                  "devices": []
+                }
+              ],
+              "invitations": [
+                { "id": "inv_abc", "kind": "existing_account", "target": "owner", "expiresAt": "2026-12-31T07:00:00.000Z" }
+              ]
+            }
+            """.trimIndent(),
+        )
+        val snap = LocalPaseoDaemonManager.parseAccessSnapshot(statusJson, lsJson)
+        assertTrue(snap.loaded)
+        assertTrue(snap.accessControlOn)
+        assertTrue(snap.relayRequiresAuth)
+        assertEquals("Owner", snap.ownerLabel)
+        assertEquals(1, snap.ownerAccount?.devices?.size)
+        assertEquals("25053PC47G", snap.ownerAccount?.devices?.first()?.label)
+        assertTrue(snap.otherAccounts.isEmpty())
+        assertEquals(1, snap.invitations.size)
+        assertEquals("inv_abc", snap.invitations.first().id)
+
+        val inviteJson = JSONObject(
+            """
+            {
+              "invitationId": "inv_xyz",
+              "token": "paseo_inv_tok",
+              "expiresAt": "2026-12-31T07:00:00.000Z",
+              "links": {
+                "app": "https://app.paseo.sh/#offer=abc",
+                "relay": "paseo+relay://relay.paseo.sh/srv_1"
+              }
+            }
+            """.trimIndent(),
+        )
+        val inv = LocalPaseoDaemonManager.parseCreatedInvite(inviteJson)
+        assertEquals("inv_xyz", inv.invitationId)
+        assertEquals("https://app.paseo.sh/#offer=abc", inv.appUrl)
+        assertEquals("paseo+relay://relay.paseo.sh/srv_1", inv.relayUri)
     }
 
     @Test

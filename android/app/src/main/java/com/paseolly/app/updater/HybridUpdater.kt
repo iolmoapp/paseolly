@@ -143,7 +143,7 @@ class HybridUpdater(
             "claude" -> bin.exists() && File(daemon.overridesDir, "providers/claude/cli.js").exists()
             "pi" -> bin.exists() && File(
                 daemon.overridesDir,
-                "providers/pi/node_modules/@mariozechner/pi-coding-agent/dist/cli.js",
+                "providers/pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
             ).exists()
             "opencode" -> bin.exists() &&
                 File(daemon.overridesBinDir, "bun").exists() &&

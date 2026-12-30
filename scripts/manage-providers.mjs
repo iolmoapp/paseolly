@@ -27,7 +27,7 @@ const AGY_MANIFEST_URL =
   "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/android_arm64.json";
 const CLAUDE_CODE_VERSION = "2.1.112";
 const CLAUDE_TARBALL_URL = `https://registry.npmjs.org/@anthropic-ai/claude-code/-/claude-code-${CLAUDE_CODE_VERSION}.tgz`;
-const NPM_PI_LATEST_URL = "https://registry.npmjs.org/@mariozechner/pi-coding-agent/latest";
+const NPM_PI_LATEST_URL = "https://registry.npmjs.org/@earendil-works/pi-coding-agent/latest";
 const GITHUB_GEM_PKG_URL = "https://raw.githubusercontent.com/iolmoapp/gem/main/package.json";
 const GITHUB_GEM_TARBALL_URL = "https://codeload.github.com/iolmoapp/gem/tar.gz/refs/heads/main";
 const GITHUB_ANTIGRAVITLY_PKG_URL = "https://raw.githubusercontent.com/iolmoapp/antigravitly/main/package.json";
@@ -105,7 +105,7 @@ function isProviderInstalled(id) {
     case "pi":
       return (
         fs.existsSync(
-          path.join(OVERRIDES_DIR, "providers/pi/node_modules/@mariozechner/pi-coding-agent/dist/cli.js"),
+          path.join(OVERRIDES_DIR, "providers/pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"),
         ) && fs.existsSync(path.join(OVERRIDES_BIN_DIR, "pi"))
       );
     case "opencode":
@@ -902,7 +902,7 @@ async function installPi() {
       JSON.stringify({
         name: "paseolly-pi-live",
         private: true,
-        dependencies: { "@mariozechner/pi-coding-agent": "latest" },
+        dependencies: { "@earendil-works/pi-coding-agent": "latest" },
       }),
     );
     const { cmd, prefixArgs } = getNpmInvocation();
@@ -924,18 +924,18 @@ async function installPi() {
       child.on("error", reject);
       child.on("close", resolve);
     });
-    const cli = path.join(stage, "node_modules/@mariozechner/pi-coding-agent/dist/cli.js");
+    const cli = path.join(stage, "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js");
     if (code !== 0 || !fs.existsSync(cli)) {
       throw new Error(`npm install Pi failed (${code}): ${out.slice(-200)}`);
     }
     const ver = String(
-      readJsonSafe(path.join(stage, "node_modules/@mariozechner/pi-coding-agent/package.json")).version || "latest",
+      readJsonSafe(path.join(stage, "node_modules/@earendil-works/pi-coding-agent/package.json")).version || "latest",
     ).trim();
     const target = path.join(OVERRIDES_DIR, "providers/pi");
     replaceDirAtomic(stage, target);
     writeWrapper(
       "pi",
-      buildNodeExecLine(path.join(target, "node_modules/@mariozechner/pi-coding-agent/dist/cli.js")),
+      buildNodeExecLine(path.join(target, "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js")),
     );
     saveProviderVersion("pi", ver);
     emit({ type: "done", id, version: ver });

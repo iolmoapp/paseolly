@@ -21,6 +21,8 @@ import androidx.core.content.ContextCompat
 import com.paseolly.app.R
 import com.paseolly.app.config.PaseollySettings
 import com.paseolly.app.config.PaseollySettingsStore
+import com.paseolly.app.daemon.AccessSnapshot
+import com.paseolly.app.daemon.CreatedInviteResult
 import com.paseolly.app.daemon.LocalDaemonState
 import com.paseolly.app.daemon.LocalDaemonStatus
 import com.paseolly.app.daemon.LocalPaseoDaemonManager
@@ -39,6 +41,7 @@ import kotlinx.coroutines.launch
 data class PaseollyUiState(
     val settings: PaseollySettings = PaseollySettings(),
     val daemonStatus: LocalDaemonStatus = LocalDaemonStatus(),
+    val accessSnapshot: AccessSnapshot = AccessSnapshot(),
     val batteryUnrestricted: Boolean = false,
     val updateState: UpdateCheckResult = UpdateCheckResult(),
 )
@@ -99,9 +102,12 @@ class PaseoDaemonService : Service() {
             if (currentState().settings.daemonEnabled) {
                 refreshNotification()
             }
-            if (dStatus.state == LocalDaemonState.RUNNING && !autoInstallAttempted) {
-                autoInstallAttempted = true
-                autoInstallMissingProvidersIfNeeded()
+            if (dStatus.state == LocalDaemonState.RUNNING) {
+                refreshAccessSnapshot()
+                if (!autoInstallAttempted) {
+                    autoInstallAttempted = true
+                    autoInstallMissingProvidersIfNeeded()
+                }
             }
             PaseoDaemonTileService.requestTileUpdate(this)
         }
@@ -293,6 +299,44 @@ class PaseoDaemonService : Service() {
                 daemon.restart(relayEnabled = true, hostName = cur.hostName)
             }
             mainHandler.post { onResult(url, err) }
+        }
+    }
+
+    fun refreshAccessSnapshot(onDone: (AccessSnapshot) -> Unit = {}) {
+        daemon.fetchAccessSnapshot { snap ->
+            updateState { copy(accessSnapshot = snap) }
+            mainHandler.post { onDone(snap) }
+        }
+    }
+
+    fun setAccessControlEnabled(enabled: Boolean, onDone: (Boolean, String?) -> Unit = { _, _ -> }) {
+        daemon.setAccessControlEnabled(enabled) { ok, err ->
+            refreshAccessSnapshot()
+            mainHandler.post { onDone(ok, err) }
+        }
+    }
+
+    fun createDeviceInvite(
+        accountName: String? = null,
+        role: String = "collaborator",
+        expires: String = "24h",
+        onDone: (CreatedInviteResult?, String?) -> Unit,
+    ) {
+        val cur = currentState().settings
+        if (!cur.relayEnabled) {
+            store.setRelayEnabled(true)
+            updateState { copy(settings = settings.copy(relayEnabled = true)) }
+        }
+        daemon.createDeviceInvite(accountName = accountName, role = role, expires = expires) { invite, err ->
+            refreshAccessSnapshot()
+            mainHandler.post { onDone(invite, err) }
+        }
+    }
+
+    fun revokeAccessTarget(targetId: String, onDone: (Boolean, String?) -> Unit = { _, _ -> }) {
+        daemon.revokeAccessTarget(targetId) { ok, err ->
+            refreshAccessSnapshot()
+            mainHandler.post { onDone(ok, err) }
         }
     }
 
