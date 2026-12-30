@@ -2,4 +2,6 @@
 <resources>
     <string name="app_name">Paseolly</string>
     <string name="qs_tile_label">Paseolly</string>
+    <string name="computerly_service_label">Paseolly Computerly</string>
+    <string name="computerly_service_description">Local loopback accessibility bridge (127.0.0.1:17421) for on-phone Computerly MCP phone control inside Paseolly.</string>
 </resources>

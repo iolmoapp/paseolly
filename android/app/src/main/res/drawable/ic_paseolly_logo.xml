@@ -4,30 +4,16 @@
     android:height="24dp"
     android:viewportWidth="100"
     android:viewportHeight="100">
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M24,84 L24,23 A6,6 0 0,1 30,17 L52,17 C67.5,17 75.5,25.5 75.5,38.5 C75.5,51.5 67.5,60 52,60 L35,60"
-        android:strokeWidth="12"
-        android:strokeColor="#FFFFFF"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round" />
+    <!-- Emerald active-daemon toggle track forming the upper bowl of P -->
     <path
         android:fillColor="#22C55E"
-        android:pathData="M50.5,38.5 m-8.6,0 a8.6,8.6 0 1,0 17.2,0 a8.6,8.6 0 1,0 -17.2,0" />
+        android:pathData="M28,17 L64.5,17 A17.5,17.5 0 0,1 64.5,52 L28,52 Z" />
+    <!-- Crisp white vertical monolith stem of P -->
     <path
-        android:fillColor="#00000000"
-        android:pathData="M73,14.5 A15,15 0 0,1 85.5,27"
-        android:strokeWidth="4.6"
-        android:strokeColor="#4ADE80"
-        android:strokeLineCap="round" />
+        android:fillColor="#FFFFFF"
+        android:pathData="M26.5,17 L27.5,17 A8.5,8.5 0 0,1 36,25.5 L36,74.5 A8.5,8.5 0 0,1 27.5,83 L26.5,83 A8.5,8.5 0 0,1 18,74.5 L18,25.5 A8.5,8.5 0 0,1 26.5,17 Z" />
+    <!-- White active toggle thumb docked inside the emerald capsule -->
     <path
-        android:fillColor="#00000000"
-        android:pathData="M79.5,7.5 A23,23 0 0,1 92.5,20.5"
-        android:strokeWidth="3.6"
-        android:strokeColor="#22C55E"
-        android:strokeAlpha="0.55"
-        android:strokeLineCap="round" />
-    <path
-        android:fillColor="#22C55E"
-        android:pathData="M49.25,73.5 L65.75,73.5 A5.25,5.25 0 0,1 71,78.75 L71,78.75 A5.25,5.25 0 0,1 65.75,84 L49.25,84 A5.25,5.25 0 0,1 44,78.75 L44,78.75 A5.25,5.25 0 0,1 49.25,73.5 Z" />
+        android:fillColor="#FFFFFF"
+        android:pathData="M64.5,34.5 m-11.2,0 a11.2,11.2 0 1,0 22.4,0 a11.2,11.2 0 1,0 -22.4,0" />
 </vector>

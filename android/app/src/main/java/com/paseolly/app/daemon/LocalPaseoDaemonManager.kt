@@ -105,6 +105,7 @@ class LocalPaseoDaemonManager(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val nativeLibDir = File(context.applicationInfo.nativeLibraryDir)
     val daemonDir = File(context.filesDir, "paseo-daemon")
+    val computerlyDir = File(context.filesDir, "computerly")
     val overridesDir = File(context.filesDir, "paseo-daemon-overrides")
     val overridesBinDir = File(overridesDir, "bin")
     val overridesNodeModulesDir = File(overridesDir, "node_modules")
@@ -515,7 +516,9 @@ class LocalPaseoDaemonManager(
                 }
 
                 ensureRuntimeExtracted()
+                ensureComputerlyExtracted()
                 ensureSymlinks()
+                ensureComputerlyMcpRegistered()
 
                 emitStatus(LocalDaemonState.STARTING, "Preparing Paseo config…")
                 writeHostNameFile()
@@ -625,7 +628,68 @@ class LocalPaseoDaemonManager(
 
     fun ensureRuntimeReadySync() {
         ensureRuntimeExtracted()
+        ensureComputerlyExtracted()
         ensureSymlinks()
+        ensureComputerlyMcpRegistered()
+    }
+
+    @Synchronized
+    private fun ensureComputerlyExtracted() {
+        val desiredVersion = runCatching {
+            context.assets.open("computerly/version.txt").bufferedReader().use { it.readText().trim() }
+        }.getOrNull().orEmpty()
+        if (desiredVersion.isBlank()) return
+        val versionStamp = File(computerlyDir, ".version")
+        val existingVersion = if (versionStamp.exists()) runCatching { versionStamp.readText().trim() }.getOrNull() else null
+        if (existingVersion == desiredVersion && File(computerlyDir, "bin/computerly-mcp.mjs").exists()) {
+            return
+        }
+        runCatching {
+            appendLog("Extracting embedded Computerly MCP (${desiredVersion.take(12)})…")
+            computerlyDir.deleteRecursively()
+            computerlyDir.mkdirs()
+            context.assets.open("computerly/computerly.tgz").use { raw ->
+                GZIPInputStream(BufferedInputStream(raw, 32768)).use { gz ->
+                    extractTar(gz, computerlyDir)
+                }
+            }
+            versionStamp.writeText(desiredVersion)
+        }.onFailure {
+            Log.w(TAG, "Failed extracting embedded Computerly MCP: ${it.message}")
+        }
+    }
+
+    @Synchronized
+    private fun ensureComputerlyMcpRegistered() {
+        val mcpEntry = File(computerlyDir, "bin/computerly-mcp.mjs")
+        if (!mcpEntry.exists()) return
+        val nodeStableBin = File(binDir, "node")
+        val cliWrapper = File(binDir, "computerly")
+        val cliScript = """
+            #!/system/bin/sh
+            exec "${nodeStableBin.absolutePath}" --no-warnings "${File(computerlyDir, "bin/computerly.mjs").absolutePath}" "${'$'}@"
+        """.trimIndent() + "\n"
+        runCatching {
+            if (!cliWrapper.exists() || cliWrapper.readText() != cliScript) {
+                cliWrapper.writeText(cliScript)
+            }
+            cliWrapper.setExecutable(true, false)
+            val localLink = File(localBinDir, "computerly")
+            localLink.delete()
+            Os.symlink(cliWrapper.absolutePath, localLink.absolutePath)
+        }.onFailure {
+            Log.w(TAG, "Failed writing computerly CLI wrapper: ${it.message}")
+        }
+        runCatching {
+            registerComputerlyMcpConfigs(
+                userHomeDir = userHomeDir,
+                paseoHomeDir = paseoHomeDir,
+                nodeBinPath = nodeStableBin.absolutePath,
+                computerlyDir = computerlyDir,
+            )
+        }.onFailure {
+            Log.w(TAG, "Failed registering Computerly MCP configs: ${it.message}")
+        }
     }
 
     fun refreshProviderLinks() {
@@ -873,6 +937,10 @@ class LocalPaseoDaemonManager(
         env["ANTIGRAVITLY_GEM_BIN"] = File(overridesBinDir, "gem").absolutePath
         env["ANTIGRAVITLY_NODE_BIN"] = File(binDir, "node").absolutePath
         env["PASEO_HOOK_CLI"] = File(binDir, "paseo").absolutePath
+        env["COMPUTERLY_PLATFORM"] = "android"
+        env["COMPUTERLY_ANDROID_MODE"] = "service"
+        env["COMPUTERLY_ANDROID_HOST"] = "127.0.0.1"
+        env["COMPUTERLY_ANDROID_PORT"] = "17421"
         env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
         env["OPENCODE_PTY_SOCKET_DIR"] = tmpDir.absolutePath
         env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
@@ -1097,6 +1165,151 @@ class LocalPaseoDaemonManager(
             }
 
             return root.toString(2) + "\n"
+        }
+
+        /**
+         * Registers the embedded Computerly MCP server idempotently across Paseo's shared
+         * MCPsly config (`~/.agents/mcps/mcp.json`) and all 6 on-phone AI provider configs
+         * while preserving any user-configured MCP servers.
+         */
+        fun registerComputerlyMcpConfigs(
+            userHomeDir: File,
+            paseoHomeDir: File,
+            nodeBinPath: String,
+            computerlyDir: File,
+        ): List<File> {
+            val mcpEntry = File(computerlyDir, "bin/computerly-mcp.mjs").absolutePath
+            val args = org.json.JSONArray().put("--no-warnings").put(mcpEntry)
+            val desc = "Computerly — embedded Paseolly Android AccessibilityService UI automation (find_roots, observe_ui, search_ui, expand_ui, inspect_ui, act_ui, read_text, wait_for)"
+            val updated = ArrayList<File>()
+
+            fun upsertJsonMcp(target: File, schemaUrl: String? = null, entryBuilder: () -> JSONObject) {
+                target.parentFile?.mkdirs()
+                val doc = if (target.exists()) {
+                    runCatching { JSONObject(target.readText()) }.getOrElse { JSONObject() }
+                } else {
+                    JSONObject()
+                }
+                if (schemaUrl != null && !doc.has("\$schema")) {
+                    doc.put("\$schema", schemaUrl)
+                }
+                val servers = doc.optJSONObject("mcpServers") ?: JSONObject()
+                servers.put("computerly", entryBuilder())
+                doc.put("mcpServers", servers)
+                val tmp = File(target.parentFile, "${target.name}.tmp")
+                tmp.writeText(doc.toString(2) + "\n")
+                tmp.renameTo(target)
+                updated.add(target)
+            }
+
+            // 1. Shared Paseo / MCPsly config (~/.agents/mcps/mcp.json)
+            upsertJsonMcp(
+                File(userHomeDir, ".agents/mcps/mcp.json"),
+                schemaUrl = "https://pi.dev/schemas/mcp.schema.json",
+            ) {
+                JSONObject()
+                    .put("command", nodeBinPath)
+                    .put("args", org.json.JSONArray(args.toString()))
+                    .put("exposure", "direct")
+                    .put("timeout", 75)
+                    .put("description", desc)
+            }
+
+            // 2. Pi (~/.pi/agent/mcp.json)
+            upsertJsonMcp(File(userHomeDir, ".pi/agent/mcp.json")) {
+                JSONObject()
+                    .put("command", nodeBinPath)
+                    .put("args", org.json.JSONArray(args.toString()))
+                    .put("exposure", "direct")
+                    .put("timeout", 75)
+                    .put("description", desc)
+            }
+
+            // 3. Claude Code (~/.claude.json)
+            upsertJsonMcp(File(userHomeDir, ".claude.json")) {
+                JSONObject()
+                    .put("type", "stdio")
+                    .put("command", nodeBinPath)
+                    .put("args", org.json.JSONArray(args.toString()))
+            }
+
+            // 4. Antigravity CLI (~/.gemini/config/mcp_config.json) & Gem CLI (~/.gem/mcp.json)
+            upsertJsonMcp(File(userHomeDir, ".gemini/config/mcp_config.json")) {
+                JSONObject()
+                    .put("command", nodeBinPath)
+                    .put("args", org.json.JSONArray(args.toString()))
+                    .put("timeout", 75000)
+            }
+            upsertJsonMcp(File(userHomeDir, ".gem/mcp.json")) {
+                JSONObject()
+                    .put("command", nodeBinPath)
+                    .put("args", org.json.JSONArray(args.toString()))
+                    .put("timeout", 75)
+                    .put("description", desc)
+            }
+
+            // 5. Antigravitly Paseo plugin ($PASEO_HOME/plugin-data/antigravitly/mcp.json)
+            upsertJsonMcp(File(paseoHomeDir, "plugin-data/antigravitly/mcp.json")) {
+                JSONObject()
+                    .put("command", nodeBinPath)
+                    .put("args", org.json.JSONArray(args.toString()))
+                    .put("exposure", "direct")
+                    .put("timeout", 75)
+                    .put("description", desc)
+            }
+
+            // 6. Codex (~/.codex/config.toml)
+            val codexToml = File(userHomeDir, ".codex/config.toml")
+            codexToml.parentFile?.mkdirs()
+            val existingToml = if (codexToml.exists()) codexToml.readText() else ""
+            val escNode = JSONObject.quote(nodeBinPath)
+            val escEntry = JSONObject.quote(mcpEntry)
+            val tomlBlock = """
+                [mcp_servers.computerly]
+                command = $escNode
+                args = ["--no-warnings", $escEntry]
+                startup_timeout_sec = 30
+                tool_timeout_sec = 75
+            """.trimIndent()
+            val sectionRegex = Regex("""\[mcp_servers\.computerly\][\s\S]*?(?=\n\[|\s*$)""")
+            val nextToml = if (sectionRegex.containsMatchIn(existingToml)) {
+                sectionRegex.replace(existingToml, Regex.escapeReplacement(tomlBlock))
+            } else {
+                val prefix = existingToml.trimEnd()
+                if (prefix.isEmpty()) "$tomlBlock\n" else "$prefix\n\n$tomlBlock\n"
+            }
+            codexToml.writeText(nextToml)
+            updated.add(codexToml)
+
+            // 7. OpenCode (~/.config/opencode/opencode.json)
+            val ocFile = File(userHomeDir, ".config/opencode/opencode.json")
+            ocFile.parentFile?.mkdirs()
+            val ocDoc = if (ocFile.exists()) {
+                runCatching { JSONObject(ocFile.readText()) }.getOrElse { JSONObject() }
+            } else {
+                JSONObject()
+            }
+            val mcpObj = ocDoc.optJSONObject("mcp") ?: JSONObject()
+            val cmdArr = org.json.JSONArray().put(nodeBinPath).put("--no-warnings").put(mcpEntry)
+            val ocEntry = JSONObject()
+                .put("type", "local")
+                .put("command", cmdArr)
+                .put("enabled", true)
+                .put("timeout", 75000)
+            val nestedServers = mcpObj.optJSONObject("servers")
+            if (nestedServers != null) {
+                nestedServers.put("computerly", ocEntry)
+                mcpObj.put("servers", nestedServers)
+            } else {
+                mcpObj.put("computerly", ocEntry)
+            }
+            ocDoc.put("mcp", mcpObj)
+            val ocTmp = File(ocFile.parentFile, "${ocFile.name}.tmp")
+            ocTmp.writeText(ocDoc.toString(2) + "\n")
+            ocTmp.renameTo(ocFile)
+            updated.add(ocFile)
+
+            return updated
         }
 
         /** Pure-Kotlin POSIX/USTAR/GNU-longname/PAX tar extractor (handles files, dirs, symlinks safely). */

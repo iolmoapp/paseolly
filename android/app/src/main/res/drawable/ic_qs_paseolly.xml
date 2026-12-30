@@ -4,23 +4,9 @@
     android:height="24dp"
     android:viewportWidth="100"
     android:viewportHeight="100">
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M24,84 L24,23 A6,6 0 0,1 30,17 L52,17 C67.5,17 75.5,25.5 75.5,38.5 C75.5,51.5 67.5,60 52,60 L35,60"
-        android:strokeWidth="12"
-        android:strokeColor="#FFFFFF"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round" />
+    <!-- Monochrome Active-Toggle P for Control Center QS tile & themed icons -->
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M50.5,38.5 m-8.6,0 a8.6,8.6 0 1,0 17.2,0 a8.6,8.6 0 1,0 -17.2,0" />
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M73,14.5 A15,15 0 0,1 85.5,27"
-        android:strokeWidth="5"
-        android:strokeColor="#FFFFFF"
-        android:strokeLineCap="round" />
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M49.25,73.5 L65.75,73.5 A5.25,5.25 0 0,1 71,78.75 L71,78.75 A5.25,5.25 0 0,1 65.75,84 L49.25,84 A5.25,5.25 0 0,1 44,78.75 L44,78.75 A5.25,5.25 0 0,1 49.25,73.5 Z" />
+        android:fillType="evenOdd"
+        android:pathData="M26.5,17 L64.5,17 A17.5,17.5 0 0,1 64.5,52 L36,52 L36,74.5 A8.5,8.5 0 0,1 27.5,83 L26.5,83 A8.5,8.5 0 0,1 18,74.5 L18,25.5 A8.5,8.5 0 0,1 26.5,17 Z M64.5,24.5 A10,10 0 1,0 64.5,44.5 A10,10 0 1,0 64.5,24.5 Z" />
 </vector>

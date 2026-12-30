@@ -288,4 +288,58 @@ class PaseollyCoreTest {
         assertFalse(providers.getJSONObject("claude").has("command"))
         assertTrue(providers.getJSONObject("opencode").has("command"))
     }
+
+    @Test
+    fun extractsEmbeddedComputerlyAndRegistersMcpAcrossAllProviders() {
+        val archive = File("src/main/assets/computerly/computerly.tgz")
+        assertTrue("Missing embedded computerly.tgz asset", archive.exists())
+        val tmpRoot = Files.createTempDirectory("paseolly-computerly-test").toFile()
+        try {
+            val compDir = File(tmpRoot, "computerly")
+            compDir.mkdirs()
+            archive.inputStream().buffered().use { raw ->
+                GZIPInputStream(raw).use { gz ->
+                    LocalPaseoDaemonManager.extractTar(gz, compDir)
+                }
+            }
+            assertTrue(File(compDir, "bin/computerly-mcp.mjs").exists())
+            assertTrue(File(compDir, "src/platform/android/backend.ts").exists())
+            assertTrue(File(compDir, "src/platform/android/helper.ts").exists())
+
+            val userHome = File(tmpRoot, "user-home").apply { mkdirs() }
+            val paseoHome = File(tmpRoot, "paseo-home").apply { mkdirs() }
+            // Seed an existing MCP server to ensure registration preserves it
+            val shared = File(userHome, ".agents/mcps/mcp.json").apply {
+                parentFile?.mkdirs()
+                writeText("""{"mcpServers":{"existing":{"url":"https://example.com"}}}""")
+            }
+            val updated = LocalPaseoDaemonManager.registerComputerlyMcpConfigs(
+                userHomeDir = userHome,
+                paseoHomeDir = paseoHome,
+                nodeBinPath = "/data/user/0/com.paseolly.app/files/paseo-daemon/bin/node",
+                computerlyDir = compDir,
+            )
+            assertEquals(8, updated.size)
+
+            val sharedJson = JSONObject(shared.readText())
+            assertTrue(sharedJson.getJSONObject("mcpServers").has("existing"))
+            val compShared = sharedJson.getJSONObject("mcpServers").getJSONObject("computerly")
+            assertEquals("/data/user/0/com.paseolly.app/files/paseo-daemon/bin/node", compShared.getString("command"))
+            assertTrue(compShared.getJSONArray("args").getString(1).endsWith("bin/computerly-mcp.mjs"))
+
+            val claudeJson = JSONObject(File(userHome, ".claude.json").readText())
+            assertEquals("stdio", claudeJson.getJSONObject("mcpServers").getJSONObject("computerly").getString("type"))
+
+            val codexToml = File(userHome, ".codex/config.toml").readText()
+            assertTrue(codexToml.contains("[mcp_servers.computerly]"))
+
+            val ocJson = JSONObject(File(userHome, ".config/opencode/opencode.json").readText())
+            assertEquals("local", ocJson.getJSONObject("mcp").getJSONObject("computerly").getString("type"))
+
+            val agJson = JSONObject(File(paseoHome, "plugin-data/antigravitly/mcp.json").readText())
+            assertTrue(agJson.getJSONObject("mcpServers").has("computerly"))
+        } finally {
+            tmpRoot.deleteRecursively()
+        }
+    }
 }

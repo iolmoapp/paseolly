@@ -49,6 +49,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.paseolly.app.BuildConfig
 import com.paseolly.app.R
+import com.paseolly.app.accessibility.ComputerlyAccessibilityService
 import com.paseolly.app.config.PaseollySettingsStore
 import com.paseolly.app.daemon.AccessSnapshot
 import com.paseolly.app.daemon.CreatedInviteResult
@@ -98,6 +99,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvLocalVoicePill: TextView
     private lateinit var tvLocalVoiceSub: TextView
     private lateinit var btnLocalVoiceAction: TextView
+
+    private lateinit var tvComputerlyPill: TextView
+    private lateinit var tvComputerlySub: TextView
+    private lateinit var btnComputerlyAction: TextView
 
     private lateinit var tvUpdaterSummary: TextView
     private lateinit var btnCheckUpdates: Button
@@ -756,6 +761,59 @@ class MainActivity : AppCompatActivity() {
         voiceCard.addView(voiceRow)
         col.addView(voiceCard)
 
+        // ==================== Section: Phone Control (Embedded Computerly) ====================
+        col.addView(makeSectionTitle("Phone Control (Computerly)", topDp = 18))
+        val compCard = makeGroupedCard()
+        val compRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(13), dp(14), dp(13))
+        }
+        val compCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(10)
+            }
+        }
+        val compHead = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        compHead.addView(
+            TextView(this).apply {
+                text = "Accessibility Bridge"
+                textSize = 14.5f
+                setTextColor(COLOR_WHITE)
+            },
+        )
+        tvComputerlyPill = TextView(this).apply {
+            text = "Off"
+            textSize = 11f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { marginStart = dp(8) }
+        }
+        compHead.addView(tvComputerlyPill)
+        compCol.addView(compHead)
+        tvComputerlySub = TextView(this).apply {
+            text = "Enable Paseolly Computerly in Accessibility · 127.0.0.1:17421"
+            textSize = 12.5f
+            setTextColor(COLOR_MUTED)
+            setPadding(0, dp(2), 0, 0)
+        }
+        compCol.addView(tvComputerlySub)
+        btnComputerlyAction = makeSmallPillButton("Enable", primary = true) {
+            runCatching { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                .onFailure { toast("Could not open Accessibility Settings") }
+        }
+        compRow.addView(compCol)
+        compRow.addView(btnComputerlyAction)
+        compCard.addView(compRow)
+        col.addView(compCard)
+
         // ==================== Section: Providers & Updates ====================
         col.addView(makeSectionTitle("Providers & Updates", topDp = 18))
         val updCard = makeGroupedCard()
@@ -927,6 +985,26 @@ class MainActivity : AppCompatActivity() {
                     btnLocalVoiceAction.setTextColor(COLOR_BG)
                     btnLocalVoiceAction.background = makeRippleSurface(COLOR_WHITE, COLOR_WHITE, 99, COLOR_RIPPLE)
                 }
+            }
+
+            // Phone Control (Embedded Computerly AccessibilityService)
+            val compActive = ComputerlyAccessibilityService.isRunning()
+            if (compActive) {
+                tvComputerlyPill.text = "Active"
+                tvComputerlyPill.setTextColor(COLOR_GREEN)
+                tvComputerlyPill.background = makeRoundedRect(COLOR_GREEN_BG, COLOR_GREEN_BORDER, 99)
+                tvComputerlySub.text = "TalkBack prefetch bridge · 127.0.0.1:${ComputerlyAccessibilityService.DEFAULT_PORT} · MCP auto-registered"
+                btnComputerlyAction.text = "Settings"
+                btnComputerlyAction.setTextColor(COLOR_WHITE)
+                btnComputerlyAction.background = makeRippleSurface(COLOR_SURFACE, COLOR_BORDER_STRONG, 99, COLOR_RIPPLE)
+            } else {
+                tvComputerlyPill.text = "Off"
+                tvComputerlyPill.setTextColor(COLOR_MUTED)
+                tvComputerlyPill.background = makeRoundedRect(COLOR_SURFACE, COLOR_BORDER, 99)
+                tvComputerlySub.text = "Enable \"Paseolly Computerly\" in Accessibility · Auto-registered for all 6 providers"
+                btnComputerlyAction.text = "Enable"
+                btnComputerlyAction.setTextColor(COLOR_BG)
+                btnComputerlyAction.background = makeRippleSurface(COLOR_WHITE, COLOR_WHITE, 99, COLOR_RIPPLE)
             }
 
             // Providers & Updates
