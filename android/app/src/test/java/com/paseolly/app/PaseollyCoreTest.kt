@@ -138,4 +138,25 @@ class PaseollyCoreTest {
             tmpOut.deleteRecursively()
         }
     }
+
+    @Test
+    fun gitBinariesHaveNoTermuxSystemConfigPaths() {
+        val jniDir = File("src/main/jniLibs/arm64-v8a")
+        if (!jniDir.exists()) return
+        val forbidden = listOf(
+            "/data/data/com.termux/files/usr/etc/gitconfig\u0000",
+            "/data/data/com.termux/files/usr/etc/gitattributes\u0000",
+            "/data/data/com.termux/files/usr/libexec/git-core\u0000",
+            "/data/data/com.termux/files/usr/share/git-core/templates\u0000",
+            "/data/data/com.termux/files/usr/bin/sh\u0000",
+        )
+        for (name in listOf("libgit_bin.so", "libgit_remote_https.so")) {
+            val file = File(jniDir, name)
+            assertTrue("Missing $name", file.exists())
+            val raw = file.readBytes().toString(Charsets.ISO_8859_1)
+            for (needle in forbidden) {
+                assertFalse("Found unpatched ${needle.trimEnd('\u0000')} in $name", raw.contains(needle))
+            }
+        }
+    }
 }

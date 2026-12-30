@@ -494,6 +494,45 @@ class LocalPaseoDaemonManager(
             runCatching { Os.symlink(target.absolutePath, link.absolutePath) }
                 .onFailure { Log.w(TAG, "symlink ${link.name} -> ${target.name} failed: ${it.message}") }
         }
+
+        // Provide POSIX /system/bin/sh git-submodule delegating to built-in `git submodule--helper`
+        // (needed by `paseo plugin install`, which runs `git submodule update --init --recursive`).
+        writeGitSubmoduleWrapper(File(gitCoreDir, "git-submodule"))
+    }
+
+    private fun writeGitSubmoduleWrapper(target: File) {
+        val script = """
+            #!/system/bin/sh
+            set -e
+            export GIT_PROTOCOL_FROM_USER=0
+            top=${'$'}(git rev-parse --show-toplevel) || exit 1
+            prefix=${'$'}(git rev-parse --show-prefix)
+            cd "${'$'}top"
+            cmd=""
+            pre=""
+            while [ "${'$'}#" -gt 0 ] && [ -z "${'$'}cmd" ]; do
+              case "${'$'}1" in
+                add|foreach|init|deinit|update|set-branch|set-url|status|summary|sync|absorbgitdirs)
+                  cmd="${'$'}1"; shift ;;
+                -q|--quiet|--cached)
+                  pre="${'$'}pre ${'$'}1"; shift ;;
+                --) shift; break ;;
+                *) break ;;
+              esac
+            done
+            [ -z "${'$'}cmd" ] && cmd="status"
+            if [ -n "${'$'}prefix" ]; then
+              exec git -C "${'$'}prefix" submodule--helper "${'$'}cmd" ${'$'}pre "${'$'}@"
+            else
+              exec git submodule--helper "${'$'}cmd" ${'$'}pre "${'$'}@"
+            fi
+        """.trimIndent() + "\n"
+        runCatching {
+            if (!target.exists() || target.readText() != script) {
+                target.writeText(script)
+            }
+            target.setExecutable(true, false)
+        }.onFailure { Log.w(TAG, "Failed writing git-submodule wrapper: ${it.message}") }
     }
 
     private fun writeHostNameFile() {
@@ -577,6 +616,10 @@ class LocalPaseoDaemonManager(
         env["GIT_SSL_CAINFO"] = certPath
         env["GIT_EXEC_PATH"] = gitCoreDir.absolutePath
         env["GIT_TEMPLATE_DIR"] = File(daemonDir, "git-templates").absolutePath
+        // Prevent Termux-built git from probing /data/data/com.termux/files/usr/etc/gitconfig (EACCES -> exit 128).
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        env["GIT_CONFIG_SYSTEM"] = "/dev/null"
+        env["GIT_CONFIG_GLOBAL"] = File(userHomeDir, ".gitconfig").absolutePath
         env["ANTIGRAVITLY_GEM_BIN"] = File(overridesBinDir, "gem").absolutePath
         env["ANTIGRAVITLY_NODE_BIN"] = File(binDir, "node").absolutePath
         env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"

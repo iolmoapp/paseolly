@@ -117,6 +117,10 @@ const TERMUX_PATH_REWRITES = [
   ["/data/data/com.termux/files/usr/lib/ossl-modules", "/system/etc/paseolly_no_ossl"],
   ["/data/data/com.termux/files/usr/etc/resolv.conf", "/system/etc/resolv.conf"],
   ["/data/data/com.termux/files/usr/etc/hosts", "/system/etc/hosts"],
+  ["/data/data/com.termux/files/usr/etc/gitconfig", "/system/etc/paseolly_no_git/gitconfig"],
+  ["/data/data/com.termux/files/usr/etc/gitattributes", "/system/etc/paseolly_no_git/gitattributes"],
+  ["/data/data/com.termux/files/usr/libexec/git-core", "/system/etc/paseolly_no_git/git-core"],
+  ["/data/data/com.termux/files/usr/share/git-core/templates", "/system/etc/paseolly_no_git/templates"],
 ];
 
 function patchElfInPlace(filePath, { patchShell = false, patchTermuxEtc = true } = {}) {
@@ -426,7 +430,7 @@ for deb in sys.argv[2:]:
   const binsToInstall = [
     { src: path.join(usr, "bin/node"), dst: "libnode_bin.so", patchShell: true },
     { src: path.join(usr, "bin/git"), dst: "libgit_bin.so", patchShell: true },
-    { src: path.join(usr, "libexec/git-core/git-remote-https"), dst: "libgit_remote_https.so", patchShell: false },
+    { src: path.join(usr, "libexec/git-core/git-remote-https"), dst: "libgit_remote_https.so", patchShell: true },
     { src: path.join(usr, "bin/rg"), dst: "librg_bin.so", patchShell: false },
     { src: path.join(usr, "bin/xz"), dst: "libxz_bin.so", patchShell: false },
   ];
@@ -529,6 +533,20 @@ for deb in sys.argv[2:]:
       }
       if (raw.includes(Buffer.from("/data/data/com.termux/files/usr/etc/hosts\0"))) {
         throw new Error(`Unpatched Termux hosts path in ${file}`);
+      }
+    }
+    if (file === "libgit_bin.so" || file === "libgit_remote_https.so") {
+      const raw = fs.readFileSync(path.join(JNI_DIR, file));
+      for (const forbidden of [
+        "/data/data/com.termux/files/usr/etc/gitconfig\0",
+        "/data/data/com.termux/files/usr/etc/gitattributes\0",
+        "/data/data/com.termux/files/usr/libexec/git-core\0",
+        "/data/data/com.termux/files/usr/share/git-core/templates\0",
+        "/data/data/com.termux/files/usr/bin/sh\0",
+      ]) {
+        if (raw.includes(Buffer.from(forbidden))) {
+          throw new Error(`Unpatched Termux git path ${forbidden.slice(0, -1)} in ${file}`);
+        }
       }
     }
   }
