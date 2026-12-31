@@ -58,6 +58,7 @@ import com.paseolly.app.daemon.LocalPaseoDaemonManager
 import com.paseolly.app.service.PaseoDaemonService
 import com.paseolly.app.service.PaseoDaemonTileService
 import com.paseolly.app.service.PaseollyUiState
+import com.paseolly.app.updater.PluginVersionInfo
 import com.paseolly.app.updater.ProviderVersionInfo
 import com.paseolly.app.updater.UpdateActionKind
 import com.paseolly.app.updater.UpdateTier
@@ -109,6 +110,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnApplyUpdate: Button
     private lateinit var providersContainer: LinearLayout
 
+    private lateinit var tvPluginsSummary: TextView
+    private lateinit var btnCheckPluginUpdates: Button
+    private lateinit var btnApplyPluginUpdates: Button
+    private lateinit var pluginsContainer: LinearLayout
+
     private var syncingControls = false
     private var latestState = PaseollyUiState()
 
@@ -149,6 +155,7 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         PaseoDaemonService.instance?.refreshBatteryStatus()
         PaseoDaemonService.instance?.refreshAccessSnapshot()
+        PaseoDaemonService.instance?.refreshInstalledPlugins()
         latestState = PaseoDaemonService.state.value
         render(latestState)
     }
@@ -847,6 +854,39 @@ class MainActivity : AppCompatActivity() {
         updCard.addView(providersContainer)
         col.addView(updCard)
 
+        // ==================== Section: Plugins & Updates ====================
+        col.addView(makeSectionTitle("Plugins & Updates", topDp = 18))
+        val pluginsCard = makeGroupedCard()
+
+        val pluginsHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+        }
+        tvPluginsSummary = TextView(this).apply {
+            text = "Antigravitly pre-installed · Tap Check Updates anytime"
+            textSize = 12.5f
+            setTextColor(COLOR_MUTED)
+        }
+        val pluginBtns = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = marginLp(top = 10)
+        }
+        btnCheckPluginUpdates = makeFullButton("Check Updates", primary = false) {
+            PaseoDaemonService.instance?.checkForPluginUpdates { res -> toast(res.summary) }
+        }
+        btnApplyPluginUpdates = makeFullButton("Update Plugins", primary = true) {
+            onApplyPluginUpdatesClicked()
+        }.apply { visibility = View.GONE }
+        pluginBtns.addView(btnCheckPluginUpdates, weightLp(1f))
+        pluginBtns.addView(btnApplyPluginUpdates, weightLp(1.1f, left = 8))
+        pluginsHeader.addView(tvPluginsSummary)
+        pluginsHeader.addView(pluginBtns)
+        pluginsCard.addView(pluginsHeader)
+
+        pluginsContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        pluginsCard.addView(pluginsContainer)
+        col.addView(pluginsCard)
+
         col.addView(
             TextView(this).apply {
                 text = "Paseo app → Add host → Direct 127.0.0.1:6767 or Connect another device · MIT (iolmoapp/paseolly)"
@@ -1038,6 +1078,28 @@ class MainActivity : AppCompatActivity() {
                 else -> btnApplyUpdate.visibility = View.GONE
             }
             rebuildProviderRows(u.providers)
+
+            // Plugins & Updates
+            val ps = st.pluginState
+            tvPluginsSummary.text = ps.summary
+            tvPluginsSummary.setTextColor(if (ps.error.isNotBlank()) COLOR_RED else COLOR_MUTED)
+            btnCheckPluginUpdates.text = if (ps.checking) "Checking…" else "Check Updates"
+            btnCheckPluginUpdates.isEnabled = !ps.checking && !ps.updating
+
+            when {
+                ps.updating -> {
+                    btnApplyPluginUpdates.visibility = View.VISIBLE
+                    btnApplyPluginUpdates.isEnabled = false
+                    btnApplyPluginUpdates.text = if (ps.progressPercent >= 0) "Updating ${ps.progressPercent}%" else "Updating…"
+                }
+                ps.outdatedIds.isNotEmpty() -> {
+                    btnApplyPluginUpdates.visibility = View.VISIBLE
+                    btnApplyPluginUpdates.isEnabled = true
+                    btnApplyPluginUpdates.text = "Update (${ps.outdatedIds.size})"
+                }
+                else -> btnApplyPluginUpdates.visibility = View.GONE
+            }
+            rebuildPluginRows(ps.plugins, ps.updating)
         } finally {
             syncingControls = false
         }
@@ -1273,6 +1335,102 @@ class MainActivity : AppCompatActivity() {
             row.addView(leftCol)
             row.addView(badge)
             providersContainer.addView(row)
+        }
+    }
+
+    private fun rebuildPluginRows(plugins: List<PluginVersionInfo>, anyUpdating: Boolean) {
+        pluginsContainer.removeAllViews()
+        for (p in plugins) {
+            pluginsContainer.addView(makeDivider())
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(16), dp(10), dp(14), dp(10))
+            }
+            val leftCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(8)
+                }
+            }
+            leftCol.addView(
+                TextView(this).apply {
+                    text = p.name
+                    textSize = 13.5f
+                    setTextColor(if (p.enabled) COLOR_WHITE else COLOR_MUTED)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                },
+            )
+            val verText = when {
+                p.updating && p.detail.isNotBlank() -> p.detail
+                p.updating -> "Updating…"
+                p.error.isNotBlank() -> "${p.installedVersion} · ${p.error}"
+                else -> buildString {
+                    append(p.installedVersion)
+                    if (p.updateAvailable && !p.latestVersion.isNullOrBlank()) {
+                        append(" → ${p.latestVersion}")
+                    }
+                    if (!p.enabled) append(" · Disabled")
+                }
+            }
+            leftCol.addView(
+                TextView(this).apply {
+                    text = verText
+                    textSize = 12f
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(
+                        when {
+                            p.error.isNotBlank() -> COLOR_RED
+                            p.updateAvailable || p.updating -> COLOR_GREEN
+                            else -> COLOR_MUTED
+                        },
+                    )
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                },
+            )
+
+            val highlight = p.updateAvailable || p.updating
+            val badgeLabel = when {
+                p.updating -> "Updating"
+                p.updateAvailable -> "Update"
+                p.preinstalled -> "Pre-installed"
+                !p.enabled -> "Disabled"
+                p.sourceKind == "directory" -> "Local"
+                else -> "Installed"
+            }
+            val badge = TextView(this).apply {
+                text = badgeLabel
+                textSize = 11f
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                setTextColor(if (highlight) COLOR_GREEN else COLOR_MUTED)
+                setPadding(dp(9), dp(3), dp(9), dp(3))
+                background = if (p.updateAvailable && !anyUpdating) {
+                    makeRippleSurface(COLOR_GREEN_BG, COLOR_GREEN_BORDER, 99, COLOR_RIPPLE)
+                } else {
+                    makeRoundedRect(
+                        fillColor = if (highlight) COLOR_GREEN_BG else COLOR_SURFACE,
+                        strokeColor = if (highlight) COLOR_GREEN_BORDER else COLOR_BORDER,
+                        radiusDp = 99,
+                    )
+                }
+                if (p.updateAvailable && !anyUpdating) {
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                        toast("Updating ${p.name}…")
+                        PaseoDaemonService.instance?.updateInstalledPlugins(listOf(p.id)) { _, msg ->
+                            toast(msg)
+                        }
+                    }
+                    attachPressScale(this)
+                }
+            }
+            row.addView(leftCol)
+            row.addView(badge)
+            pluginsContainer.addView(row)
         }
     }
 
@@ -1636,6 +1794,13 @@ class MainActivity : AppCompatActivity() {
             toast("Downloading Local Voice runtime (~43 MB)…")
             PaseoDaemonService.instance?.installLocalVoice { _, msg -> toast(msg) }
         }
+    }
+
+    private fun onApplyPluginUpdatesClicked() {
+        val ps = latestState.pluginState
+        if (ps.updating || ps.outdatedIds.isEmpty()) return
+        toast("Updating ${ps.outdatedIds.size} plugin(s)…")
+        PaseoDaemonService.instance?.updateInstalledPlugins(ps.outdatedIds) { _, msg -> toast(msg) }
     }
 
     private fun onApplyUpdateClicked() {

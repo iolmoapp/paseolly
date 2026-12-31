@@ -342,4 +342,107 @@ class PaseollyCoreTest {
             tmpRoot.deleteRecursively()
         }
     }
+
+    @Test
+    fun discoversPreinstalledAntigravitlyAndAllHostPluginsAndAppliesUpdateChecks() {
+        val tmpRoot = Files.createTempDirectory("paseolly-plugins-test").toFile()
+        try {
+            val paseoHome = File(tmpRoot, "paseo-home").apply { mkdirs() }
+            val daemonDir = File(tmpRoot, "daemon").apply { mkdirs() }
+            val overridesDir = File(tmpRoot, "overrides").apply { mkdirs() }
+
+            // Pre-installed Antigravitly inside daemonDir
+            val agDir = File(daemonDir, "plugins/antigravitly").apply { mkdirs() }
+            File(agDir, "paseo-plugin.json").writeText("""{"id":"antigravitly","name":"Antigravitly"}""")
+            File(agDir, "package.json").writeText("""{"name":"antigravitly","version":"1.0.21"}""")
+
+            // User-installed git plugin (ringly) + disabled plugin (vocally)
+            val ringlyDir = File(paseoHome, "plugins/ringly/checkout/plugin").apply { mkdirs() }
+            File(ringlyDir, "paseo-plugin.json").writeText("""{"id":"ringly","name":"Ringly"}""")
+            File(ringlyDir, "package.json").writeText("""{"name":"ringly","version":"2.2.6"}""")
+
+            val vocallyDir = File(paseoHome, "plugins/vocally/checkout").apply { mkdirs() }
+            File(vocallyDir, "paseo-plugin.json").writeText("""{"id":"vocally","name":"Vocally"}""")
+            File(vocallyDir, "package.json").writeText("""{"name":"vocally","version":"1.2.0"}""")
+
+            File(paseoHome, "config.json").writeText(
+                JSONObject()
+                    .put(
+                        "plugins",
+                        JSONObject()
+                            .put("antigravitly", JSONObject().put("source", "directory").put("path", agDir.absolutePath).put("enabled", true))
+                            .put("vocally", JSONObject().put("source", "directory").put("path", vocallyDir.absolutePath).put("enabled", false))
+                            .put("ringly", JSONObject().put("source", "directory").put("path", ringlyDir.absolutePath).put("enabled", true)),
+                    )
+                    .toString(),
+            )
+            File(paseoHome, "plugins/sources.json").apply {
+                parentFile?.mkdirs()
+                writeText(
+                    """
+                    {
+                      "ringly": { "kind": "git", "remote": "https://github.com/iolmoapp/ringly.git" },
+                      "vocally": { "kind": "git", "remote": "https://github.com/iolmoapp/vocally.git" }
+                    }
+                    """.trimIndent(),
+                )
+            }
+
+            val discovered = HybridUpdater.discoverInstalledPlugins(
+                paseoHomeDir = paseoHome,
+                daemonDir = daemonDir,
+                overridesDir = overridesDir,
+                bundledAntigravitlyVer = "1.0.21",
+            )
+            assertEquals(listOf("antigravitly", "ringly", "vocally"), discovered.map { it.id })
+            assertTrue(discovered[0].preinstalled)
+            assertEquals("preinstalled", discovered[0].sourceKind)
+            assertEquals("1.0.21", discovered[0].installedVersion)
+
+            assertFalse(discovered[1].preinstalled)
+            assertEquals("git", discovered[1].sourceKind)
+            assertEquals("2.2.6", discovered[1].installedVersion)
+            assertTrue(discovered[1].updatable)
+            assertTrue(discovered[1].enabled)
+
+            assertFalse(discovered[2].enabled)
+            assertEquals("git", discovered[2].sourceKind)
+
+            // Apply `paseo plugin update --all --check --json` output
+            val updateItem = JSONObject(
+                """
+                {
+                  "id": "ringly",
+                  "outcome": "update",
+                  "current": {
+                    "identity": { "kind": "git", "remote": "https://github.com/iolmoapp/ringly.git", "pluginPath": "plugin" },
+                    "currentRevision": "1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                  },
+                  "target": { "kind": "git", "commit": "2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+                }
+                """.trimIndent(),
+            )
+            val checked = HybridUpdater.applyPluginUpdateCheckItem(discovered[1], updateItem) { _, _, _ -> "2.2.7" }
+            assertTrue(checked.updateAvailable)
+            assertEquals("2.2.7", checked.latestVersion)
+            assertEquals("2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", checked.targetRevision)
+
+            // Fallback to short commit SHA when package.json version cannot be fetched
+            val checkedSha = HybridUpdater.applyPluginUpdateCheckItem(discovered[1], updateItem) { _, _, _ -> null }
+            assertTrue(checkedSha.updateAvailable)
+            assertEquals("2222222", checkedSha.latestVersion)
+
+            // GitHub raw package.json URL builder handles subpath and root plugins
+            assertEquals(
+                "https://raw.githubusercontent.com/iolmoapp/ringly/abcdef1/plugin/package.json",
+                HybridUpdater.buildGithubRawPackageJsonUrl("https://github.com/iolmoapp/ringly.git", "abcdef1", "plugin"),
+            )
+            assertEquals(
+                "https://raw.githubusercontent.com/iolmoapp/vocally/abcdef1/package.json",
+                HybridUpdater.buildGithubRawPackageJsonUrl("https://github.com/iolmoapp/vocally.git", "abcdef1", "."),
+            )
+        } finally {
+            tmpRoot.deleteRecursively()
+        }
+    }
 }

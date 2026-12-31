@@ -29,6 +29,7 @@ import com.paseolly.app.daemon.LocalPaseoDaemonManager
 import com.paseolly.app.ui.MainActivity
 import com.paseolly.app.updater.HybridUpdater
 import com.paseolly.app.updater.LocalVoiceState
+import com.paseolly.app.updater.PluginUpdatesState
 import com.paseolly.app.updater.UpdateActionKind
 import com.paseolly.app.updater.UpdateCheckResult
 import kotlinx.coroutines.CoroutineScope
@@ -46,6 +47,7 @@ data class PaseollyUiState(
     val batteryUnrestricted: Boolean = false,
     val localVoiceState: LocalVoiceState = LocalVoiceState(),
     val updateState: UpdateCheckResult = UpdateCheckResult(),
+    val pluginState: PluginUpdatesState = PluginUpdatesState(),
 )
 
 /**
@@ -67,6 +69,7 @@ class PaseoDaemonService : Service() {
     private var isForegroundActive = false
     @Volatile private var autoInstallAttempted = false
     @Volatile private var providerOpRunning = false
+    @Volatile private var pluginOpRunning = false
     @Volatile private var localVoiceOpRunning = false
 
     private val notificationWatchdogRunnable = object : Runnable {
@@ -107,6 +110,7 @@ class PaseoDaemonService : Service() {
             }
             if (dStatus.state == LocalDaemonState.RUNNING) {
                 refreshAccessSnapshot()
+                refreshInstalledPlugins()
                 if (!autoInstallAttempted) {
                     autoInstallAttempted = true
                     autoInstallMissingProvidersIfNeeded()
@@ -117,6 +121,7 @@ class PaseoDaemonService : Service() {
         updater = HybridUpdater(this, daemon)
 
         val initialMissing = updater.missingProviderIds()
+        val initialPlugins = updater.loadInstalledPlugins(queryRunningDaemon = false)
         updateState {
             copy(
                 settings = loaded,
@@ -142,6 +147,10 @@ class PaseoDaemonService : Service() {
                     },
                     providers = updater.loadInstalledProviders(),
                     missingProviderIds = initialMissing,
+                ),
+                pluginState = PluginUpdatesState(
+                    summary = formatPluginsSummary(initialPlugins.size),
+                    plugins = initialPlugins,
                 ),
             )
         }
@@ -408,8 +417,182 @@ class PaseoDaemonService : Service() {
         val cur = currentState().updateState
         val ids = (cur.missingProviderIds + cur.onPhoneOutdatedIds)
             .distinct()
-            .ifEmpty { HybridUpdater.ON_PHONE_PROVIDER_IDS + "antigravitly" }
+            .ifEmpty { HybridUpdater.ON_PHONE_PROVIDER_IDS }
         runOnPhoneProviderInstall(ids, label = "Updating ${ids.size} provider(s) on-phone…", onDone = onDone)
+    }
+
+    // --- Host Plugins Discovery & Updates ---
+
+    fun refreshInstalledPlugins() {
+        if (pluginOpRunning) return
+        scope.launch {
+            runCatching {
+                val cur = currentState().pluginState
+                val prevById = cur.plugins.associateBy { it.id }
+                val rows = updater.loadInstalledPlugins(previousById = prevById, queryRunningDaemon = true)
+                val outdated = rows.filter { it.updateAvailable }.map { it.id }
+                updateState {
+                    val ps = pluginState
+                    if (ps.checking || ps.updating) this
+                    else copy(
+                        pluginState = ps.copy(
+                            plugins = rows,
+                            outdatedIds = outdated,
+                            summary = if (outdated.isNotEmpty()) {
+                                ps.summary
+                            } else if (ps.summary.startsWith("All ") || ps.summary.startsWith("Antigravitly")) {
+                                formatPluginsSummary(rows.size)
+                            } else {
+                                ps.summary
+                            },
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun checkForPluginUpdates(onDone: (PluginUpdatesState) -> Unit = {}) {
+        if (pluginOpRunning) {
+            onDone(currentState().pluginState)
+            return
+        }
+        pluginOpRunning = true
+        updateState {
+            copy(
+                pluginState = pluginState.copy(
+                    checking = true,
+                    error = "",
+                    summary = "Checking installed plugins on host…",
+                ),
+            )
+        }
+        scope.launch {
+            val res = runCatching { updater.checkForPluginUpdates() }.getOrElse { err ->
+                currentState().pluginState.copy(
+                    checking = false,
+                    error = err.message ?: "Plugin update check failed",
+                    summary = "Check failed: ${err.message?.take(90) ?: "network error"}",
+                )
+            }
+            pluginOpRunning = false
+            updateState { copy(pluginState = res) }
+            mainHandler.post { onDone(res) }
+        }
+    }
+
+    fun updateInstalledPlugins(
+        targetIds: List<String>? = null,
+        onDone: (Boolean, String) -> Unit = { _, _ -> },
+    ) {
+        if (pluginOpRunning) {
+            onDone(false, "Plugin update already in progress")
+            return
+        }
+        val cur = currentState().pluginState
+        val ids = (targetIds ?: cur.outdatedIds).distinct()
+        if (ids.isEmpty()) {
+            onDone(true, "All installed plugins are up to date")
+            return
+        }
+        pluginOpRunning = true
+        updateState {
+            copy(
+                pluginState = pluginState.copy(
+                    updating = true,
+                    progressPercent = 0,
+                    error = "",
+                    summary = if (ids.size == 1) "Updating ${ids.first()}…" else "Updating ${ids.size} plugin(s)…",
+                ),
+            )
+        }
+        scope.launch {
+            val wl = runCatching {
+                powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Paseolly:PluginUpdate").apply {
+                    setReferenceCounted(false)
+                    acquire(10 * 60_000L)
+                }
+            }.getOrNull()
+            val res = try {
+                runCatching {
+                    val outcome = updater.updatePlugins(ids, cur.plugins) { activeId, step, pct ->
+                        val prevById = currentState().pluginState.plugins.associateBy { it.id }
+                        val rows = updater.loadInstalledPlugins(
+                            activeId = activeId,
+                            activeStep = step,
+                            previousById = prevById,
+                            queryRunningDaemon = false,
+                        )
+                        updateState {
+                            copy(
+                                pluginState = pluginState.copy(
+                                    updating = true,
+                                    progressPercent = pct,
+                                    summary = step,
+                                    plugins = rows,
+                                ),
+                            )
+                        }
+                    }
+                    if (outcome.needsDaemonRestart && currentState().settings.daemonEnabled) {
+                        daemon.restart()
+                    }
+                    val prevById = currentState().pluginState.plugins.associateBy { it.id }
+                        .filterKeys { it !in ids }
+                    val refreshed = updater.loadInstalledPlugins(
+                        previousById = prevById,
+                        queryRunningDaemon = !outcome.needsDaemonRestart,
+                    )
+                    val remainingOutdated = refreshed.filter { it.updateAvailable }.map { it.id }
+                    val msg = when {
+                        outcome.failedSummary.isNotEmpty() && outcome.updatedSummary.isNotEmpty() ->
+                            "Updated ${outcome.updatedCount}; failed: ${outcome.failedSummary.joinToString(", ")}"
+                        outcome.failedSummary.isNotEmpty() ->
+                            "Failed: ${outcome.failedSummary.joinToString(", ")}"
+                        outcome.updatedSummary.isNotEmpty() ->
+                            "Updated: ${outcome.updatedSummary.joinToString(", ")}"
+                        else -> "All installed plugins are up to date"
+                    }
+                    updateState {
+                        copy(
+                            pluginState = pluginState.copy(
+                                updating = false,
+                                progressPercent = -1,
+                                plugins = refreshed,
+                                outdatedIds = remainingOutdated,
+                                summary = msg,
+                                error = if (outcome.failedSummary.isNotEmpty()) msg else "",
+                            ),
+                        )
+                    }
+                    (outcome.failedSummary.isEmpty()) to msg
+                }.getOrElse { err ->
+                    val msg = err.message ?: "Plugin update failed"
+                    val refreshed = updater.loadInstalledPlugins(queryRunningDaemon = false)
+                    updateState {
+                        copy(
+                            pluginState = pluginState.copy(
+                                updating = false,
+                                progressPercent = -1,
+                                plugins = refreshed,
+                                error = msg,
+                                summary = "Plugin update failed: ${msg.take(90)}",
+                            ),
+                        )
+                    }
+                    false to msg
+                }
+            } finally {
+                runCatching { if (wl?.isHeld == true) wl.release() }
+            }
+            pluginOpRunning = false
+            mainHandler.post { onDone(res.first, res.second) }
+        }
+    }
+
+    private fun formatPluginsSummary(count: Int): String = when {
+        count <= 1 -> "Antigravitly pre-installed · Tap Check Updates anytime"
+        else -> "Antigravitly pre-installed · $count plugins on host"
     }
 
     private fun runOnPhoneProviderInstall(

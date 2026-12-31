@@ -475,6 +475,65 @@ class LocalPaseoDaemonManager(
         return parsed
     }
 
+    fun syncAntigravitlyConfigPath() {
+        runCatching {
+            val pw = store.getPassword()
+            val hash = ensureBcryptHash(pw)
+            writeOrUpdateConfigJson(hash, relayEnabledFlag)
+        }.onFailure { err ->
+            appendLog("Failed syncing Antigravitly plugin path in config.json: ${err.message}")
+        }
+    }
+
+    /**
+     * Runs `paseo plugin <subArgs...> --json --home <paseoHome>` and returns `(exitCode, rawStdout, rawStderr)`.
+     * Note: `paseo plugin update --all --check --json` exits 1 if any single plugin errored even while printing
+     * a valid JSON array for all plugins, so callers should parse JSON before treating exitCode != 0 as fatal.
+     */
+    fun runPaseoPluginCliRawSync(subArgs: List<String>): Triple<Int, String, String> {
+        val nodeBin = File(nativeLibDir, "libnode_bin.so")
+        val cliEntry = File(daemonDir, "node_modules/@getpaseo/cli/bin/paseo")
+        if (!nodeBin.exists() || !cliEntry.exists()) {
+            throw IllegalStateException("Paseo runtime not ready yet")
+        }
+        val cmd = ArrayList<String>().apply {
+            add(nodeBin.absolutePath)
+            add(cliEntry.absolutePath)
+            add("plugin")
+            addAll(subArgs)
+            add("--json")
+            add("--home")
+            add(paseoHomeDir.absolutePath)
+        }
+        val pb = ProcessBuilder(cmd)
+        pb.directory(daemonDir)
+        applyDaemonEnvironment(pb.environment())
+        val pw = store.getPassword().trim()
+        if (pw.isNotEmpty()) {
+            pb.environment()["PASEO_PASSWORD"] = pw
+        }
+        val proc = pb.start()
+        val out = proc.inputStream.bufferedReader().readText().trim()
+        val err = proc.errorStream.bufferedReader().readText().trim()
+        val code = proc.waitFor()
+        return Triple(code, out, err)
+    }
+
+    fun listDaemonPluginsJsonSync(): org.json.JSONArray? {
+        val (code, out, _) = runPaseoPluginCliRawSync(listOf("ls"))
+        val arr = extractJsonArray(out)
+        if (arr != null) return arr
+        if (code != 0) return null
+        return null
+    }
+
+    private fun extractJsonArray(raw: String): org.json.JSONArray? {
+        val trimmed = raw.trim()
+        val idx = trimmed.indexOf('[')
+        if (idx < 0) return null
+        return runCatching { org.json.JSONArray(trimmed.substring(idx)) }.getOrNull()
+    }
+
     private fun extractJsonObject(raw: String): JSONObject? {
         val trimmed = raw.trim()
         val idx = trimmed.indexOf('{')
