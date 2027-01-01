@@ -1,7 +1,7 @@
 {
-  "generatedAt": "2026-12-30T17:19:20.589Z",
+  "generatedAt": "2027-01-01T12:31:19.648Z",
   "native": {
-    "paseo": "0.23.2",
+    "paseo": "0.23.3",
     "nodejs-lts": "24.24.0-1",
     "git": "2.98.0",
     "ripgrep": "16.0.0",
