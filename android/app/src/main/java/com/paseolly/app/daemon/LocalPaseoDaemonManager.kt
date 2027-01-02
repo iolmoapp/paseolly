@@ -1,7 +1,9 @@
 package com.paseolly.app.daemon
 
 import android.content.Context
+import android.os.Process as AndroidProcess
 import android.system.Os
+import android.system.OsConstants
 import android.util.Log
 import com.paseolly.app.config.PaseollySettingsStore
 import kotlinx.coroutines.CoroutineScope
@@ -22,6 +24,7 @@ import java.io.InputStreamReader
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.ArrayDeque
+import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.GZIPInputStream
 
 enum class LocalDaemonState {
@@ -125,7 +128,9 @@ class LocalPaseoDaemonManager(
     @Volatile private var relayEnabledFlag = false
     @Volatile private var hostNameValue = PaseollySettingsStore.DEFAULT_HOST_NAME
     @Volatile private var currentStatus = LocalDaemonStatus()
+    private val lifecycleGen = AtomicLong(0L)
     private var supervisorJob: Job? = null
+    private var stopJob: Job? = null
 
     fun currentStatus(): LocalDaemonStatus = currentStatus
     fun isRunning(): Boolean = currentStatus.state == LocalDaemonState.RUNNING
@@ -150,34 +155,54 @@ class LocalPaseoDaemonManager(
     fun start(relayEnabled: Boolean, hostName: String = hostNameValue) {
         relayEnabledFlag = relayEnabled
         hostNameValue = hostName.trim().ifBlank { PaseollySettingsStore.DEFAULT_HOST_NAME }
-        wantRunning = true
-        if (supervisorJob?.isActive == true && (currentStatus.state == LocalDaemonState.STARTING || currentStatus.state == LocalDaemonState.RUNNING)) {
+        if (wantRunning && supervisorJob?.isActive == true && (currentStatus.state == LocalDaemonState.STARTING || currentStatus.state == LocalDaemonState.RUNNING)) {
             return
         }
+        val gen = lifecycleGen.incrementAndGet()
+        wantRunning = true
+        val prevStop = stopJob
         supervisorJob?.cancel()
         supervisorJob = scope.launch {
-            runSupervisorLoop()
+            prevStop?.join()
+            if (lifecycleGen.get() == gen && wantRunning) {
+                destroyProcessTreeSync()
+                runSupervisorLoop()
+            }
         }
     }
 
-    fun stop() {
+    fun stop(onStopped: (() -> Unit)? = null) {
+        val gen = lifecycleGen.incrementAndGet()
         wantRunning = false
         supervisorJob?.cancel()
         supervisorJob = null
-        destroyProcess()
         emitStatus(LocalDaemonState.STOPPED, "Stopped", pid = -1L)
+        val prevStop = stopJob
+        stopJob = scope.launch {
+            prevStop?.join()
+            if (lifecycleGen.get() == gen) {
+                destroyProcessTreeSync()
+            }
+            onStopped?.invoke()
+        }
     }
 
     fun restart(relayEnabled: Boolean = relayEnabledFlag, hostName: String = hostNameValue) {
         relayEnabledFlag = relayEnabled
         hostNameValue = hostName.trim().ifBlank { PaseollySettingsStore.DEFAULT_HOST_NAME }
-        wantRunning = false
-        supervisorJob?.cancel()
-        destroyProcess()
+        val gen = lifecycleGen.incrementAndGet()
         wantRunning = true
+        val prevStop = stopJob
+        supervisorJob?.cancel()
         supervisorJob = scope.launch {
-            delay(300L)
-            runSupervisorLoop()
+            prevStop?.join()
+            if (lifecycleGen.get() == gen && wantRunning) {
+                destroyProcessTreeSync()
+                delay(250L)
+                if (lifecycleGen.get() == gen && wantRunning) {
+                    runSupervisorLoop()
+                }
+            }
         }
     }
 
@@ -558,7 +583,15 @@ class LocalPaseoDaemonManager(
     }
 
     fun release() {
-        stop()
+        lifecycleGen.incrementAndGet()
+        wantRunning = false
+        supervisorJob?.cancel()
+        supervisorJob = null
+        // Best-effort non-blocking cleanup on background scope if anything is still alive.
+        if (process != null || scanManagedChildPids().isNotEmpty()) {
+            scope.launch { destroyProcessTreeSync() }
+        }
+        emitStatus(LocalDaemonState.STOPPED, "Stopped", pid = -1L)
     }
 
     private suspend fun runSupervisorLoop() {
@@ -1008,17 +1041,116 @@ class LocalPaseoDaemonManager(
         env["NODE_OPTIONS"] = "--max-old-space-size=768"
     }
 
-    private fun destroyProcess() {
+    /**
+     * Gracefully terminates the Paseo CLI launcher, Paseo Supervisor, Paseo Daemon, plugins,
+     * provider servers (opencode/mcp-bridge), and detached PPID=1 workers (terminal-worker.mjs,
+     * whatsapp/daemon.mjs) belonging to Paseolly's own UID without ever touching the app JVM.
+     */
+    @Synchronized
+    private fun destroyProcessTreeSync() {
         val p = process
         process = null
+        val pPid = p?.let { extractPid(it).toInt() }?.takeIf { it > 0 }
+        val initialPids = LinkedHashSet<Int>().apply {
+            if (pPid != null && pPid != AndroidProcess.myPid()) add(pPid)
+            addAll(scanManagedChildPids())
+        }
+        if (p == null && initialPids.isEmpty()) {
+            File(paseoHomeDir, "daemon.pid").delete()
+            File(paseoHomeDir, "daemon.lock").delete()
+            return
+        }
+
         if (p != null) {
             runCatching { p.destroy() }
-            runCatching {
-                Thread.sleep(250L)
-                if (p.isAlive) p.destroyForcibly()
+        }
+        for (pid in initialPids) {
+            runCatching { Os.kill(pid, OsConstants.SIGTERM) }
+        }
+
+        val deadlineMs = System.currentTimeMillis() + GRACEFUL_STOP_TIMEOUT_MS
+        while (System.currentTimeMillis() < deadlineMs) {
+            val aliveProc = p?.isAlive == true
+            val remaining = scanManagedChildPids()
+            if (!aliveProc && remaining.isEmpty()) break
+            runCatching { Thread.sleep(150L) }
+        }
+
+        val survivors = scanManagedChildPids()
+        if (p?.isAlive == true) {
+            runCatching { p.destroyForcibly() }
+        }
+        for (pid in survivors) {
+            runCatching { Os.kill(pid, OsConstants.SIGKILL) }
+        }
+        if (survivors.isNotEmpty() || p?.isAlive == true) {
+            val killDeadlineMs = System.currentTimeMillis() + 600L
+            while (System.currentTimeMillis() < killDeadlineMs) {
+                if (p?.isAlive != true && scanManagedChildPids().isEmpty()) break
+                runCatching { Thread.sleep(100L) }
             }
         }
+
+        File(paseoHomeDir, "daemon.pid").delete()
+        File(paseoHomeDir, "daemon.lock").delete()
+        appendLog(
+            "Stopped Paseo daemon process tree (signaled=${initialPids.size}, forceKilled=${survivors.size})",
+        )
     }
+
+    private fun scanManagedChildPids(): Set<Int> {
+        val myPid = AndroidProcess.myPid()
+        val myUid = AndroidProcess.myUid()
+        val prefixes = listOf(
+            context.filesDir.absolutePath,
+            nativeLibDir.absolutePath,
+            context.cacheDir.absolutePath,
+        ).filter { it.isNotBlank() }
+        val procs = readSameUidProcEntries(myUid)
+        return selectManagedChildPidsToTerminate(
+            procs = procs,
+            selfPid = myPid,
+            packageName = context.packageName,
+            ownedPathPrefixes = prefixes,
+        )
+    }
+
+    private fun readSameUidProcEntries(myUid: Int): List<ProcInfo> {
+        val procRoot = File("/proc")
+        val entries = procRoot.listFiles() ?: return emptyList()
+        val out = ArrayList<ProcInfo>()
+        for (dir in entries) {
+            val pid = dir.name.toIntOrNull() ?: continue
+            if (!dir.isDirectory) continue
+            val statusUid = readProcRealUid(dir)
+            if (statusUid != null && statusUid != myUid) continue
+            val statText = runCatching { File(dir, "stat").readText() }.getOrNull() ?: continue
+            val (ppid, comm) = parseProcStatPpidAndComm(statText) ?: continue
+            val cmdlineRaw = runCatching { File(dir, "cmdline").readBytes() }.getOrNull()
+            val cmdline = if (cmdlineRaw != null && cmdlineRaw.isNotEmpty()) {
+                String(cmdlineRaw, Charsets.UTF_8)
+                    .replace('\u0000', ' ')
+                    .trim()
+            } else {
+                ""
+            }
+            out.add(ProcInfo(pid = pid, ppid = ppid, comm = comm, cmdline = cmdline))
+        }
+        return out
+    }
+
+    private fun readProcRealUid(procDir: File): Int? = runCatching {
+        val status = File(procDir, "status")
+        if (!status.canRead()) return@runCatching null
+        status.bufferedReader().useLines { lines ->
+            for (line in lines) {
+                if (line.startsWith("Uid:")) {
+                    return@useLines line.substringAfter("Uid:").trim().split(Regex("\\s+")).firstOrNull()?.toIntOrNull()
+                }
+            }
+            null
+        }
+    }.getOrNull()
 
     private fun isPortOpen(host: String, port: Int): Boolean = runCatching {
         Socket().use { s ->
@@ -1066,11 +1198,82 @@ class LocalPaseoDaemonManager(
         onStatusChanged(next)
     }
 
+    data class ProcInfo(
+        val pid: Int,
+        val ppid: Int,
+        val comm: String,
+        val cmdline: String,
+    )
+
     companion object {
         private const val TAG = "PaseollyDaemon"
         const val LISTEN_PORT = 6767
         const val LISTEN_ADDR = "127.0.0.1:$LISTEN_PORT"
         private const val MAX_LOG_LINES = 100
+        private const val GRACEFUL_STOP_TIMEOUT_MS = 2_500L
+
+        /** Parses `(ppid, comm)` from Linux `/proc/<pid>/stat`, safely handling spaces in `comm`. */
+        fun parseProcStatPpidAndComm(statContent: String): Pair<Int, String>? {
+            val openIdx = statContent.indexOf('(')
+            val closeIdx = statContent.lastIndexOf(')')
+            if (openIdx < 0 || closeIdx <= openIdx || closeIdx + 2 >= statContent.length) return null
+            val comm = statContent.substring(openIdx + 1, closeIdx)
+            val rest = statContent.substring(closeIdx + 2).trim().split(Regex("\\s+"))
+            // After `comm)`: field 0 is state, field 1 is ppid.
+            val ppid = rest.getOrNull(1)?.toIntOrNull() ?: return null
+            return ppid to comm
+        }
+
+        /**
+         * Selects all Paseo daemon / plugin / provider / detached worker PIDs to terminate on Stop,
+         * transitively including child shells (`sh`), while strictly protecting the app JVM itself.
+         */
+        fun selectManagedChildPidsToTerminate(
+            procs: List<ProcInfo>,
+            selfPid: Int,
+            packageName: String,
+            ownedPathPrefixes: List<String>,
+        ): Set<Int> {
+            val cleanPkg = packageName.trim()
+            val prefixes = ownedPathPrefixes.map { it.trim() }.filter { it.isNotEmpty() }
+            fun isProtectedAppProcess(p: ProcInfo): Boolean {
+                if (p.pid == selfPid) return true
+                if (cleanPkg.isEmpty()) return false
+                return p.cmdline == cleanPkg ||
+                    p.cmdline.startsWith("$cleanPkg:") ||
+                    p.cmdline.startsWith("$cleanPkg ") ||
+                    p.comm == cleanPkg
+            }
+
+            val matched = LinkedHashSet<Int>()
+            for (p in procs) {
+                if (isProtectedAppProcess(p)) continue
+                val cmd = p.cmdline
+                val comm = p.comm
+                val matchesPath = prefixes.any { cmd.contains(it) }
+                val matchesTitle = cmd.startsWith("Paseo Daemon") ||
+                    cmd.startsWith("Paseo Supervisor") ||
+                    comm.startsWith("Paseo Daemon") ||
+                    comm.startsWith("Paseo Superviso")
+                if (matchesPath || matchesTitle) {
+                    matched.add(p.pid)
+                }
+            }
+
+            // Expand transitively to catch child processes spawned by matched workers (e.g. PTY `sh`).
+            var changed = true
+            while (changed) {
+                changed = false
+                for (p in procs) {
+                    if (p.pid in matched || isProtectedAppProcess(p)) continue
+                    if (p.ppid in matched) {
+                        matched.add(p.pid)
+                        changed = true
+                    }
+                }
+            }
+            return matched
+        }
 
         fun parseAccessSnapshot(statusJson: JSONObject, lsJson: JSONObject): AccessSnapshot {
             val mode = statusJson.optString("mode", "open").trim().ifBlank { "open" }

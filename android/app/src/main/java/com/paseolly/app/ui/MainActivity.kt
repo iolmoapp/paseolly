@@ -153,11 +153,28 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        isForeground = true
+        if (PaseoDaemonService.instance == null) {
+            val settings = PaseollySettingsStore(this).load()
+            if (settings.daemonEnabled) {
+                PaseoDaemonService.ensureStarted(this, PaseoDaemonService.ACTION_ENSURE_SERVICE)
+            } else {
+                runCatching { startService(Intent(this, PaseoDaemonService::class.java)) }
+            }
+        } else {
+            PaseoDaemonService.instance?.onUiVisibilityChanged(foreground = true)
+        }
         PaseoDaemonService.instance?.refreshBatteryStatus()
         PaseoDaemonService.instance?.refreshAccessSnapshot()
         PaseoDaemonService.instance?.refreshInstalledPlugins()
         latestState = PaseoDaemonService.state.value
         render(latestState)
+    }
+
+    override fun onPause() {
+        isForeground = false
+        PaseoDaemonService.instance?.onUiVisibilityChanged(foreground = false)
+        super.onPause()
     }
 
     private fun buildRootLayout(): View {
@@ -2263,6 +2280,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+        @Volatile var isForeground = false
+
         // Paseo Native Dark Charcoal Palette (Matches Paseo Hosts & Devices settings)
         private val COLOR_BG = Color.parseColor("#111113")
         private val COLOR_CARD = Color.parseColor("#18181B")

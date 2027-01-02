@@ -174,8 +174,18 @@ class PaseoDaemonService : Service() {
         val startedAsFgs = intent?.getBooleanExtra(EXTRA_STARTED_AS_FGS, false) == true
         when (intent?.action) {
             ACTION_START_DAEMON -> setDaemonEnabled(true)
-            ACTION_STOP_DAEMON -> setDaemonEnabled(false)
-            ACTION_TOGGLE_DAEMON -> toggleDaemon()
+            ACTION_STOP_DAEMON -> {
+                if (startedAsFgs && !isForegroundActive) {
+                    startForegroundCompat(forceNotify = false)
+                }
+                setDaemonEnabled(false)
+            }
+            ACTION_TOGGLE_DAEMON -> {
+                if (startedAsFgs && !isForegroundActive) {
+                    startForegroundCompat(forceNotify = false)
+                }
+                toggleDaemon()
+            }
             ACTION_RESTORE_NOTIFICATION, ACTION_ENSURE_SERVICE -> {
                 if (currentState().settings.daemonEnabled) {
                     startForegroundCompat(forceNotify = true)
@@ -185,9 +195,13 @@ class PaseoDaemonService : Service() {
                     }
                     mainHandler.removeCallbacks(notificationWatchdogRunnable)
                     mainHandler.postDelayed(notificationWatchdogRunnable, NOTIFICATION_WATCHDOG_MS)
-                } else if (startedAsFgs) {
-                    startForegroundCompat(forceNotify = false)
+                } else {
+                    if (startedAsFgs) {
+                        startForegroundCompat(forceNotify = false)
+                    }
                     stopForegroundNotification()
+                    cancelServiceRecoveryAlarm()
+                    maybeStopSelfWhenIdle()
                 }
             }
             else -> {
@@ -196,17 +210,21 @@ class PaseoDaemonService : Service() {
                 } else if (startedAsFgs) {
                     startForegroundCompat(forceNotify = false)
                     stopForegroundNotification()
+                    maybeStopSelfWhenIdle()
                 }
             }
         }
         refreshBatteryStatus()
         PaseoDaemonTileService.requestTileUpdate(this)
-        return START_STICKY
+        return if (currentState().settings.daemonEnabled) START_STICKY else START_NOT_STICKY
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
-        if (!currentState().settings.daemonEnabled) return
+        if (!currentState().settings.daemonEnabled) {
+            maybeStopSelfWhenIdle()
+            return
+        }
         startForegroundCompat(forceNotify = true)
         runCatching {
             sendBroadcast(Intent(this, PaseoBootReceiver::class.java).setAction(ACTION_ENSURE_SERVICE))
@@ -226,11 +244,28 @@ class PaseoDaemonService : Service() {
         PaseoDaemonTileService.requestTileUpdate(this)
         if (shouldRecover) {
             scheduleServiceRecoveryAlarm(1_800L)
+        } else {
+            cancelServiceRecoveryAlarm()
         }
         super.onDestroy()
     }
 
     // --- Public API ---
+
+    private fun hasActiveUiOp(): Boolean = providerOpRunning || pluginOpRunning || localVoiceOpRunning
+
+    private fun maybeStopSelfWhenIdle() {
+        if (!currentState().settings.daemonEnabled && !MainActivity.isForeground && !hasActiveUiOp()) {
+            stopForegroundNotification()
+            stopSelf()
+        }
+    }
+
+    fun onUiVisibilityChanged(foreground: Boolean) {
+        if (!foreground) {
+            mainHandler.postDelayed({ maybeStopSelfWhenIdle() }, 1_000L)
+        }
+    }
 
     fun setDaemonEnabled(enabled: Boolean) {
         store.setDaemonEnabled(enabled)
@@ -242,9 +277,12 @@ class PaseoDaemonService : Service() {
             mainHandler.postDelayed(notificationWatchdogRunnable, NOTIFICATION_WATCHDOG_MS)
             daemon.start(cur.relayEnabled, cur.hostName)
         } else {
+            cancelServiceRecoveryAlarm()
             mainHandler.removeCallbacks(notificationWatchdogRunnable)
-            daemon.stop()
             stopForegroundNotification()
+            daemon.stop {
+                mainHandler.post { maybeStopSelfWhenIdle() }
+            }
         }
         PaseoDaemonTileService.requestTileUpdate(this)
     }
@@ -957,13 +995,16 @@ class PaseoDaemonService : Service() {
         nm.activeNotifications.any { it.id == NOTIF_ID }
     }.getOrDefault(false)
 
-    private fun scheduleServiceRecoveryAlarm(delayMs: Long) {
-        val pi = PendingIntent.getBroadcast(
+    private fun recoveryAlarmPendingIntent(flags: Int = PendingIntent.FLAG_UPDATE_CURRENT): PendingIntent? =
+        PendingIntent.getBroadcast(
             this,
-            44,
+            RECOVERY_ALARM_REQUEST_CODE,
             Intent(this, PaseoBootReceiver::class.java).setAction(ACTION_ENSURE_SERVICE),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            flags or PendingIntent.FLAG_IMMUTABLE,
         )
+
+    private fun scheduleServiceRecoveryAlarm(delayMs: Long) {
+        val pi = recoveryAlarmPendingIntent() ?: return
         runCatching {
             alarmManager.setAndAllowWhileIdle(
                 AlarmManager.RTC_WAKEUP,
@@ -971,6 +1012,12 @@ class PaseoDaemonService : Service() {
                 pi,
             )
         }
+    }
+
+    private fun cancelServiceRecoveryAlarm() {
+        val pi = recoveryAlarmPendingIntent(PendingIntent.FLAG_NO_CREATE) ?: return
+        runCatching { alarmManager.cancel(pi) }
+        runCatching { pi.cancel() }
     }
 
     private fun queryBatteryUnrestricted(): Boolean = runCatching {
@@ -990,7 +1037,8 @@ class PaseoDaemonService : Service() {
 
         const val CHANNEL_ID = "paseolly_daemon_channel"
         const val NOTIF_ID = 6767
-        private const val NOTIFICATION_WATCHDOG_MS = 15_000L
+        private const val RECOVERY_ALARM_REQUEST_CODE = 44
+        private const val NOTIFICATION_WATCHDOG_MS = 30_000L
 
         const val EXTRA_STARTED_AS_FGS = "started_as_fgs"
         const val ACTION_START_DAEMON = "com.paseolly.action.START_DAEMON"
@@ -1006,15 +1054,17 @@ class PaseoDaemonService : Service() {
                 putExtra(EXTRA_STARTED_AS_FGS, true)
             }
 
-        fun ensureStarted(context: Context, action: String? = null) {
+        fun ensureStartedStrict(context: Context, action: String? = null) {
             val intent = startServiceIntent(context, action)
-            runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(intent)
-                } else {
-                    context.startService(intent)
-                }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
             }
+        }
+
+        fun ensureStarted(context: Context, action: String? = null) {
+            runCatching { ensureStartedStrict(context, action) }
         }
     }
 }

@@ -44,6 +44,15 @@
             </intent-filter>
         </activity>
 
+        <!-- Zero-UI fallback when Android 14-16 blocks direct FGS start from Quick Settings -->
+        <activity
+            android:name=".ui.PaseoTileTrampolineActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:finishOnTaskLaunch="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <service
             android:name=".service.PaseoDaemonService"
             android:enabled="true"

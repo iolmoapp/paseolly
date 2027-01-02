@@ -445,4 +445,36 @@ class PaseollyCoreTest {
             tmpRoot.deleteRecursively()
         }
     }
+
+    @Test
+    fun parsesProcStatAndSelectsAllManagedDaemonAndOrphanedWorkersWithoutKillingAppJvm() {
+        val parsed = LocalPaseoDaemonManager.parseProcStatPpidAndComm("16377 (Paseo Daemon) S 16352 16275 16275 0 -1 4194304")
+        assertEquals(16352 to "Paseo Daemon", parsed)
+
+        val procs = listOf(
+            LocalPaseoDaemonManager.ProcInfo(8173, 1655, "om.paseolly.app", "com.paseolly.app"),
+            LocalPaseoDaemonManager.ProcInfo(16275, 8173, "libnode_bin.so", "/data/app/lib/arm64/libnode_bin.so /data/user/0/com.paseolly.app/files/paseo-daemon/node_modules/@getpaseo/cli/bin/paseo daemon run"),
+            LocalPaseoDaemonManager.ProcInfo(16352, 16275, "Paseo Superviso", "Paseo Supervisor"),
+            LocalPaseoDaemonManager.ProcInfo(16377, 16352, "Paseo Daemon", "Paseo Daemon"),
+            LocalPaseoDaemonManager.ProcInfo(16424, 1, "libnode_bin.so", "/data/app/lib/arm64/libnode_bin.so /data/user/0/com.paseolly.app/files/paseo-home/terminal-worker/terminal-worker.mjs"),
+            LocalPaseoDaemonManager.ProcInfo(22277, 16424, "sh", "sh"),
+            LocalPaseoDaemonManager.ProcInfo(23431, 1, "libnode_bin.so", "/data/app/lib/arm64/libnode_bin.so /data/user/0/com.paseolly.app/files/paseo-user-home/.pi/agent/whatsapp/daemon.mjs"),
+            LocalPaseoDaemonManager.ProcInfo(17055, 16377, "bun", "bun /data/user/0/com.paseolly.app/files/paseo-daemon-overrides/providers/opencode/index.js serve"),
+            LocalPaseoDaemonManager.ProcInfo(24195, 17055, "node", "node /data/user/0/com.paseolly.app/files/paseo-home/plugin-data/mcpsly/bin/mcp-bridge.mjs"),
+            LocalPaseoDaemonManager.ProcInfo(99999, 1, "unrelated", "/system/bin/unrelated"),
+        )
+        val targets = LocalPaseoDaemonManager.selectManagedChildPidsToTerminate(
+            procs = procs,
+            selfPid = 8173,
+            packageName = "com.paseolly.app",
+            ownedPathPrefixes = listOf(
+                "/data/user/0/com.paseolly.app/files",
+                "/data/app/lib/arm64",
+                "/data/user/0/com.paseolly.app/cache",
+            ),
+        )
+        assertFalse("Must never terminate Paseolly app JVM", 8173 in targets)
+        assertFalse("Must never terminate unrelated process", 99999 in targets)
+        assertEquals(setOf(16275, 16352, 16377, 16424, 22277, 23431, 17055, 24195), targets)
+    }
 }
